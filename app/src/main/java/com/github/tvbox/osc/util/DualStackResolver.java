@@ -74,6 +74,29 @@ public final class DualStackResolver {
     private static final int MAX_PROBE_PER_FAMILY = 2;
     private static final ExecutorService POOL = Executors.newFixedThreadPool(4);
 
+    // ==================== r225：AAAA 尾部收敛 + 地址级失败熔断 ====================
+    //
+    // 实测（2026-11-15 21:34–21:39 真机日志）：一台走移动网络的设备上，Cloudflare 类域名
+    // 一次解析出 4~9 个 AAAA，全部 SYN 黑洞；OkHttp 3.12.11 没有 Happy-Eyeballs，
+    // 按 Dns 返回顺序串行建连、每个地址各吃满 8s connectTimeout ⇒
+    // 单域名单轮就烧 72s（日志里 ikunzyapi.com 试了 9 个 v6），而它的 IPv4 只是 RST ~200ms。
+    //
+    // 治法两条，都只影响"先试哪些地址"，不改变任何地址的真实可用性判定：
+    //   ① 尾部收敛：双栈且 IPv4 存在时，AAAA 最多留 MAX_V6_KEEP 个（有实测死地址时留 1 个）；
+    //   ② 失败熔断：connectFailed 记下"这个 host 的这个 v6 地址连不上"（TTL 内），
+    //      下次排序时把已判死的 v6 排到最后/裁掉，避免每次重新观测都要再烧一遍 8s。
+    //
+    // 边界（守住 v87 铁律"探测只排序、绝不删地址"）：
+    //   · 纯 IPv6 / 无 IPv4 时原样返回，绝不裁剪；
+    //   · IPv4 一个不减；
+    //   · 收敛后至少保留 1 个 IPv6，不会出现"整表为空"；
+    //   · 任何异常一律返回原列表。
+    private static final int MAX_V6_KEEP = 2;
+    private static final long DEAD_ADDR_TTL_MS = 10 * 60 * 1000L;
+    private static final int DEAD_ADDR_MAX = 256;
+    /** host|地址文本 → 最近一次失败时间（只记 IPv6，IPv4 不参与尾部收敛） */
+    private static final ConcurrentHashMap<String, Long> DEAD_ADDR = new ConcurrentHashMap<>();
+
     private DualStackResolver() {
     }
 
@@ -256,7 +279,7 @@ public final class DualStackResolver {
                             : (hasCacheRecord(host, port) ? "cache-miss" : "none")));
                     logOrderOnce(host, "pref=v" + pref + " via=" + why
                             + " first=" + addrText(out.get(0)) + " total=" + out.size());
-                    return out;                                  // 另一族仍在尾部（铁律 1）
+                    return trimV6Tail(host, out);                 // 另一族仍在尾部（铁律 1）
                 }
                 out.clear();                                     // 该族一个地址都没有 ⇒ 落回默认
                 logOrderOnce(host, "pref=v" + pref + " no-such-family->default");
@@ -277,7 +300,7 @@ public final class DualStackResolver {
                     logOrderOnce(host, "via=probe first=" + addrText(fast.address)
                             + " " + fast.probeMs + "ms v6=" + fast.viaV6
                             + (fast.fromCache ? " cached" : "") + " total=" + out.size());
-                    return out;
+                    return trimV6Tail(host, out);
                 }
             }
 
@@ -288,13 +311,13 @@ public final class DualStackResolver {
                 for (InetAddress a : all) {
                     if (!a.equals(first)) out.add(a);
                 }
-                return out;
+                return trimV6Tail(host, out);
             }
 
             // 4) 默认：IPv4 优先（探测不可用时的最后兜底）
             for (InetAddress a : all) if (a instanceof Inet4Address) out.add(a);
             for (InetAddress a : all) if (!(a instanceof Inet4Address)) out.add(a);
-            return out.isEmpty() ? all : out;
+            return trimV6Tail(host, out.isEmpty() ? all : out);
         } catch (Throwable t) {
             return all;                                       // 铁律 2
         }
@@ -481,6 +504,100 @@ public final class DualStackResolver {
             // recordSuccess 来自真实连接，地址总数未知（-1）⇒ 调用方按"可固化"处理，
             // 但 connectFailed 会立即作废，所以不会长期固化在一个坏 IP 上
             put(host, port, addr, -1);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    // ---------------------------------------------------- r225：AAAA 尾部收敛 / 地址熔断
+
+    /**
+     * r225：把 AAAA 尾部收敛到「最多 {@link #MAX_V6_KEEP} 个（存在实测死地址时 1 个）」。
+     *
+     * <p>只裁 AAAA，不动 IPv4，也不改顺序 —— 保留的元素仍按 {@code order()} 排好的相对次序，
+     * OkHttp 依旧按这个顺序串行建连，只是不再把 4~9 个黑洞 v6 全试一遍。</p>
+     *
+     * <p>纯 IPv6（无 IPv4）原样返回；收敛后至少保留 1 个 IPv6；异常回退原列表。</p>
+     */
+    private static List<InetAddress> trimV6Tail(String host, List<InetAddress> list) {
+        try {
+            if (list == null || list.size() <= 1) return list;
+            List<InetAddress> v6all = new ArrayList<>();
+            boolean hasV4 = false;
+            boolean hasDead6 = false;
+            for (InetAddress a : list) {
+                if (a instanceof Inet4Address) {
+                    hasV4 = true;
+                } else if (a instanceof Inet6Address) {
+                    v6all.add(a);
+                    if (isAddrDead(host, a)) hasDead6 = true;
+                }
+            }
+            if (!hasV4 || v6all.isEmpty()) return list;          // 纯 IPv6 / 无双栈：不动
+            int keep = hasDead6 ? 1 : MAX_V6_KEEP;
+            if (v6all.size() <= keep) return list;               // 本来就不多：不动
+
+            // 先按原序挑"非死"的 v6，不够再补"已判死"的（保证至少留 1 个，绝不整表为空）
+            List<InetAddress> keepV6 = new ArrayList<>(keep);
+            for (InetAddress a : v6all) {
+                if (keepV6.size() >= keep) break;
+                if (!isAddrDead(host, a)) keepV6.add(a);
+            }
+            for (InetAddress a : v6all) {
+                if (keepV6.size() >= keep) break;
+                if (!keepV6.contains(a)) keepV6.add(a);
+            }
+            if (keepV6.isEmpty()) keepV6.add(v6all.get(0));
+
+            // 按原顺序重建：非 v6 全留，v6 只留 keepV6
+            List<InetAddress> out = new ArrayList<>(list.size());
+            for (InetAddress a : list) {
+                if (a instanceof Inet6Address) {
+                    if (keepV6.contains(a)) out.add(a);
+                } else {
+                    out.add(a);
+                }
+            }
+            return out.isEmpty() ? list : out;
+        } catch (Throwable t) {
+            return list;                                         // 铁律 2
+        }
+    }
+
+    /** r225：该地址是否在 TTL 内被实测判死（只用于 AAAA 尾部收敛，不用于排除 IPv4）。 */
+    public static boolean isAddrDead(String host, InetAddress addr) {
+        try {
+            if (host == null || host.isEmpty() || addr == null) return false;
+            String k = host + "|" + addr.getHostAddress();
+            Long at = DEAD_ADDR.get(k);
+            if (at == null) return false;
+            if (System.currentTimeMillis() - at >= DEAD_ADDR_TTL_MS) {
+                DEAD_ADDR.remove(k);
+                return false;
+            }
+            return true;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /**
+     * r225：记录一次「这个 host 的这个地址连不上」，由 {@link NetEventListener#connectFailed} 调用。
+     *
+     * <p><b>只记 IPv6</b>：IPv4 失败多为 RST（~200ms，代价小）且不参与尾部收敛；
+     * 记了没有用途，反而会无谓增长表。目标就是把"每个 v6 地址要烧 8s 才知道它不通"
+     * 变成"烧一次就记住，10 分钟内不再试"。</p>
+     */
+    public static void recordAddrFailure(String host, InetAddress addr) {
+        try {
+            if (host == null || host.isEmpty() || addr == null) return;
+            if (!(addr instanceof Inet6Address)) return;
+            DEAD_ADDR.put(host + "|" + addr.getHostAddress(), System.currentTimeMillis());
+            if (DEAD_ADDR.size() <= DEAD_ADDR_MAX) return;
+            long cutoff = System.currentTimeMillis() - DEAD_ADDR_TTL_MS;
+            for (java.util.Iterator<java.util.Map.Entry<String, Long>> it = DEAD_ADDR.entrySet().iterator(); it.hasNext(); ) {
+                if (it.next().getValue() < cutoff) it.remove();
+            }
+            if (DEAD_ADDR.size() > DEAD_ADDR_MAX) DEAD_ADDR.clear();   // 极简上限，防无界增长
         } catch (Throwable ignored) {
         }
     }

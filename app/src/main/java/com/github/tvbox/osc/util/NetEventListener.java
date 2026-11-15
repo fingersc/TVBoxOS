@@ -12,6 +12,7 @@ import okhttp3.Handshake;
 import okhttp3.Protocol;
 import okhttp3.Request;
 import okhttp3.Response;
+import xyz.doikki.videoplayer.util.DualStackPrefs;
 
 /**
  * 网络分段计时（v87）。
@@ -165,6 +166,31 @@ public final class NetEventListener extends EventListener {
     @Override
     public void dnsStart(Call call, String domainName) {
         mark(call).dnsStart = now();
+        // r225：把「媒体请求的真实端口」补进双栈端口提示。
+        //   背景：okhttp3.Dns#lookup 拿不到端口，而并行探测（Happy-Eyeballs 等价物）必须有端口才能探。
+        //   此前只有 Exo 的 setDataSource 会 notePort，IJK 播放和预取回源都没有 ⇒ 那些域名只能按
+        //   "IPv4 优先 + 全部 AAAA 尾部"串行试，黑洞 v6 每个吃满 8s。
+        //   只在媒体 URL 上补：API/封面这类"一次要探测几十个域名"的请求不碰，
+        //   否则 4 线程探针池会被占满，反而拖慢起播（这是本项不覆盖 API 主机的唯一原因）。
+        try {
+            okhttp3.HttpUrl u = call.request().url();
+            if (u != null && isMediaUrl(u.encodedPath())) {
+                DualStackPrefs.notePort(u.host(), u.port());
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** r225：媒体类路径判断（只用于决定要不要补端口提示，不参与任何可用性判定）。 */
+    private static boolean isMediaUrl(String path) {
+        if (path == null) {
+            return false;
+        }
+        return path.endsWith(".m3u8") || path.endsWith(".m3u")
+                || path.endsWith(".ts") || path.endsWith(".m4s")
+                || path.endsWith(".mp4") || path.endsWith(".m4v")
+                || path.endsWith(".flv")
+                || path.contains("/seg");     // 分片代理 /seg.ts?sk=..
     }
 
     @Override
@@ -229,6 +255,13 @@ public final class NetEventListener extends EventListener {
         if (!isImageCall(call)) {
             try {
                 DualStackResolver.invalidate(call.request().url().host(), call.request().url().port());
+            } catch (Throwable ignored) {
+            }
+            // r225：把这个实测连不上的 v6 地址记进"死地址"表（TTL 10min），
+            //   下次排序不再把它排在前面、并参与 AAAA 尾部收敛，避免每次重新观测都再烧 8s。
+            try {
+                DualStackResolver.recordAddrFailure(call.request().url().host(),
+                        inetSocketAddress.getAddress());
             } catch (Throwable ignored) {
             }
         }
