@@ -1038,14 +1038,10 @@ public final class PrefetchManager {
      * 只受单 host 名额（给播放头留一个）与近期错误约束。</p>
      */
     private static int prefetchCap(Session s) {
-        // r225-B1：冷启动窗口内不预取——只下播放头点名的那一片。
-        //   理由：开播瞬间 4 条流（1 播放头 + 3 预取）共享同一条瓶颈链路；
-        //   对 HTTP/1.1 源更是"一次开 4 条 TCP+TLS"。实测 c.baisiweiting.com 1.5s 内 4 次握手。
-        if (!s.mediaServed) {
-            if (System.currentTimeMillis() - s.createdAt < COLD_WINDOW_MS) {
-                return 0;
-            }
-        }
+        // ★ r225-B1 已删除（2026-11-16 用户拍板）：原先「冷启动 8s 内不预取」。
+        //   实测无收益（有/无 B1 的首帧中位数都是 4.2s），也无害（23:35 的 4 次起播后卡顿
+        //   全部发生在 cold=0 的窗口，真凶是 B4 的 800ms 回源，已另行回退）。
+        //   故回到「一开始就正常预取」，减少一层状态判断。COLD_WINDOW_MS 仅保留给 cold= 日志。
         int cap = Math.min(PREFETCH_CONCURRENCY, MAX_PER_HOST - 1);
         if (cap < 1) {
             cap = 1;

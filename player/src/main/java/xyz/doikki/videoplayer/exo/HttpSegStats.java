@@ -32,7 +32,6 @@ public final class HttpSegStats {
         }
         n++;
         bytes += byteCount;
-        totalBytesEver += byteCount;
         msSum += elapsedMs;
         if (elapsedMs > maxMs) {
             maxMs = elapsedMs;
@@ -59,6 +58,20 @@ public final class HttpSegStats {
         msSum = 0;
         maxMs = 0;
         slow2s = 0;
+    }
+
+    /**
+     * r225-C1：<b>边读边记</b>——每读到一段字节就累加进 {@link #totalBytesEver}。
+     *
+     * <p>为什么不能只在 close 时记：起播看门狗要判的是「这 10s 里有没有字节在进」，
+     * 而典型慢源的首片是「慢慢滴 10 秒还没下完」——请求没 close，只在 close 记账
+     * 就永远看不到这段进度，C1 会在最该救的场景里"无字节可判"。</p>
+     */
+    public static synchronized void addLive(int n) {
+        if (n <= 0) {
+            return;
+        }
+        totalBytesEver += n;
     }
 
     public static synchronized int peekCount() {

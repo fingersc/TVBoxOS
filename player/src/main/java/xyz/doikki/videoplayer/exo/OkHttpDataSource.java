@@ -118,6 +118,8 @@ public final class OkHttpDataSource extends BaseDataSource implements HttpDataSo
     // r156：真实分片下载记账（open→close）所需的请求起始时刻与一次性标记
     private long reqStartMs;
     private boolean segReported;
+    /** r225-C1：本次请求是否媒体分片——决定要不要在读取过程中就上报字节（供起播看门狗判断"慢但在动"）。 */
+    private boolean segIsMedia;
 
     public OkHttpDataSource(Call.Factory callFactory) {
         this(callFactory, null);
@@ -184,6 +186,7 @@ public final class OkHttpDataSource extends BaseDataSource implements HttpDataSo
         this.dataSpec = dataSpec;
         reqStartMs = SystemClock.elapsedRealtime();
         segReported = false;
+        segIsMedia = dataSpec != null && dataSpec.uri != null && isMediaUrl(dataSpec.uri.toString());
         bytesRead = 0;
         bytesToRead = 0;
         transferInitializing(dataSpec);
@@ -428,6 +431,10 @@ public final class OkHttpDataSource extends BaseDataSource implements HttpDataSo
         }
 
         bytesRead += read;
+        if (segIsMedia) {
+            // r225-C1：边读边记——首片"慢慢滴 10 秒还没下完"时，起播看门狗也能看到进度（不是彻底不通）
+            HttpSegStats.addLive(read);
+        }
         bytesTransferred(read);
         return read;
     }

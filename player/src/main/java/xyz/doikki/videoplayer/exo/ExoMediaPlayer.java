@@ -365,6 +365,48 @@ public class ExoMediaPlayer extends AbstractPlayer implements Player.Listener {
         }
     }
 
+    // ==================== r225：错误类型上报（供上层决定"要不要换内核"） ====================
+    //
+    // 背景（2026-11-16 004 日志）：`playerError` 一律触发"换播放器重放同一 URL"，
+    // 但那次错误的底层是 `HttpDataSourceException`（SSL 被 reset / manifest IO 失败），
+    // 传输层问题换内核不可能解决 —— 实测空转 6 秒（35.8s→41.6s）后又回滚到 IJK。
+    //
+    // 这里只做一件事：把"最近一次**真正交回上层**的错误是不是 IO/传输类"记下来，
+    // 让 PlayFragment 决定是"只换线"还是"允许换内核"。分类与换线/翻族逻辑完全解耦。
+    private static volatile boolean sLastErrorIo;
+    private static volatile long sLastErrorAt;
+
+    /**
+     * r225：最近一次交给上层的播放器错误是否属于 IO/传输类（{@code maxAgeMs} 内有效）。
+     *
+     * <p>带时间窗是刻意的：IJK 那边报错不会经过本类，若只留一个永久标志，
+     * 之后一次 IJK 的 STATE_ERROR 会被误判成"IO 错误"而跳过换内核。</p>
+     */
+    public static boolean lastErrorWasIo(long maxAgeMs) {
+        if (!sLastErrorIo) {
+            return false;
+        }
+        return android.os.SystemClock.elapsedRealtime() - sLastErrorAt <= maxAgeMs;
+    }
+
+    /** 异常链里出现 {@link java.io.IOException}，或 errorCode 落在 {@code ERROR_CODE_IO_*} 区间（2000–2999）。 */
+    private static boolean isIoLikeError(Throwable e) {
+        int guard = 0;
+        for (Throwable t = e; t != null && guard < 8; guard++) {
+            if (t instanceof PlaybackException) {
+                int c = ((PlaybackException) t).errorCode;
+                if (c >= 2000 && c < 3000) {
+                    return true;
+                }
+            }
+            if (t instanceof java.io.IOException) {
+                return true;
+            }
+            t = t.getCause();
+        }
+        return false;
+    }
+
     @Override
     public void onPlayerError(PlaybackException error) {
         PlayLog.e("echo-Exo player error: " + currentPlayPath, error);
@@ -387,6 +429,9 @@ public class ExoMediaPlayer extends AbstractPlayer implements Player.Listener {
         if (isTransportError(error) && dropFamilyOnTransportError()) {
             return;
         }
+        // r225：到这里才是"真正交回上层"的错误 —— 记下分类供 PlayFragment 判"换内核有没有意义"。
+        sLastErrorIo = isIoLikeError(error);
+        sLastErrorAt = android.os.SystemClock.elapsedRealtime();
         if (mPlayerEventListener != null) {
             mPlayerEventListener.onError();
         }

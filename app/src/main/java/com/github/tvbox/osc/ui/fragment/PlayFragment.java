@@ -1250,11 +1250,26 @@ public class PlayFragment extends BaseLazyFragment {
     }
 
     /**
-     * ★ r204 方案 A：只有“播放器自身报错”（STATE_ERROR → errReplay）才允许把 Exo 切到 IJK。
+     * ★ r204 方案 A：只有“播放器自身报错”（STATE_ERROR → errReplay）才允许换内核。
      * 起播超时 / 嗅探失败 / 解析错误一律只换线路、换源，不再换播放器。
+     *
+     * <p>★ r225（004 日志实证）：再细分一层——若这次错误是 <b>IO/传输类</b>
+     * （{@code ERROR_CODE_IO_*}，或异常链里有 {@link java.io.IOException}，典型如 SSL 被 reset、
+     * manifest 拉不下来），换内核不可能解决，一律只换线。004 那次正是如此：切到 IJK 空转 6s 后回滚。
+     * 只有解码/解析/渲染类错误才继续允许换内核（那才是换内核有意义的场景）。</p>
      */
     void errorWithRetryOnPlayerError(String err, boolean finish) {
-        errorWithRetry(err, finish, true);
+        boolean ioLike = false;
+        try {
+            int pl = mVodPlayerCfg == null ? -1 : mVodPlayerCfg.optInt("pl", -1);
+            // pl==1 是 IJK：Exo 侧的错误标记对 IJK 无效，保持原行为
+            ioLike = pl != 1 && xyz.doikki.videoplayer.exo.ExoMediaPlayer.lastErrorWasIo(3000L);
+        } catch (Throwable ignored) {
+        }
+        if (ioLike) {
+            LOG.i("echo-autoRetry player error is IO-like, line-only (no kernel switch)");
+        }
+        errorWithRetry(err, finish, !ioLike);
     }
 
     private void errorWithRetry(String err, boolean finish, boolean allowSwitchPlayer) {
