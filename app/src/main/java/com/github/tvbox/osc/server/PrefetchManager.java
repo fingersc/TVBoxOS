@@ -44,7 +44,8 @@ import okhttp3.ResponseBody;
  *       {@code /seg?sk=<sessionKey>&i=<序号>}（见 {@link M3u8PrefetchPlan}）；</li>
  *   <li>播放器请求某一 {@code /seg} 时：该片已下载完 ⇒ 直接回整片；正在下载 ⇒
  *       <b>边下边发</b>（chunked，首字节到就返回）；没下 ⇒ 最多等
- *       {@link #FIRST_BYTE_WAIT_MS} 拿首字节，拿不到就 302 回源。
+ *       {@link #FIRST_BYTE_WAIT_FIRST_MS}（起播后为 {@link #FIRST_BYTE_WAIT_AFTER_MS}）
+ *       拿首字节，拿不到就 302 回源。
  *       窗口宽度由 {@link PrefetchController} 自适应；</li>
  *   <li>任何异常/超时/不支持 → {@link SegResult#redirect} 让播放器 302 回源，等同于旧行为，
  *       绝不让「加速」成为新的故障点。</li>
@@ -83,8 +84,31 @@ public final class PrefetchManager {
     private static final int MAX_SEGMENT_BYTES = 4 * 1024 * 1024;
 
     private static final int MAX_SESSIONS = 2;
-    /** 首字节等待上限：拿不到就 302 回源，绝不把播放器卡在本地代理上。 */
-    private static final long FIRST_BYTE_WAIT_MS = 1500;
+    /**
+     * r225-B4：首字节等待上限（分档）。
+     *
+     * <p>原实现一刀切 1500ms。实测（22:33 / 22:56 / 23:16 三轮真机）：
+     * 能下的会话 {@code waitAvg=117ms / waitMax=1247ms / served%=100}——首字节早就在；
+     * 而拿不到的会话 {@code waitAvg=1501ms / dl=0/0}，那 1.5s 是纯损失。
+     * 所以<b>只下调"已在播之后"那一档</b>（1500→800ms），首片保持 1500ms 不动：
+     * 首片调大只会把"死源"的等待拉长，反而更晚 302 回源。</p>
+     */
+    private static final long FIRST_BYTE_WAIT_FIRST_MS = 1500;
+    private static final long FIRST_BYTE_WAIT_AFTER_MS = 800;
+    /**
+     * r225-B1：冷启动窗口。会话创建后这段时间内不预取，只下播放头点名的那一片——
+     * 避免 4 条流（1 播放头 + 3 预取）去抢同一条瓶颈链路、或对 H1 源一次开 4 条连接。
+     * 超过窗口仍未起播则恢复预取，防止播放头真卡住时把预取永久压制。
+     */
+    private static final long COLD_WINDOW_MS = 8000;
+    /**
+     * r225-B3：预取有效性熔断门限。
+     * 样本 ≥ {@link #SUPPRESS_MIN_REQ} 次、{@code served% < 20} 且 {@code redir% > 50}
+     * ⇒ 判定"预取在空跑"，本会话停止预取，只保留下发/回源。
+     */
+    private static final int SUPPRESS_MIN_REQ = 12;
+    private static final int SUPPRESS_SERVED_PCT = 20;
+    private static final int SUPPRESS_REDIR_PCT = 50;
     /** 单个切片下载的墙钟上限（慢速滴流服务器保护）。 */
     private static final long SEG_DOWNLOAD_DEADLINE_MS = 45000;
 
@@ -357,6 +381,11 @@ public final class PrefetchManager {
          * r201：已提交下载任务但尚未结束（防止同一片被重复排队）。
          */
         boolean queued;
+        /**
+         * r225-B2β：这一片已经 302 交给播放器自己去源站取了。
+         * 之后不再为它排预取（避免同一条瓶颈链路上下两遍）。
+         */
+        boolean playerOwned;
     }
 
     private final class Session {
@@ -403,6 +432,13 @@ public final class PrefetchManager {
         volatile int cursor = 1;
         volatile long lastAccess = System.currentTimeMillis();
         volatile boolean closed = false;
+
+        /** r225-B1：本会话是否已经成功把一片交给播放器（=起播完成）。冷启动判定用。 */
+        volatile boolean mediaServed = false;
+        /** r225-B1：会话创建时间，配合 {@link #COLD_WINDOW_MS} 做冷启动窗口兜底。 */
+        final long createdAt = System.currentTimeMillis();
+        /** r225-B3：预取有效性熔断——served% 低 + redir% 高时置真，本会话只保留下发/回源。 */
+        volatile boolean prefetchSuppressed = false;
 
         long totalBytes = 0;
         double ewmaBpm = 0;          // bytes/ms（单连接）
@@ -560,7 +596,8 @@ public final class PrefetchManager {
      * 处理播放器的 /seg 请求：
      * <ul>
      *   <li>整片已在内存 ⇒ 200/206 直接回（支持 Range）；</li>
-     *   <li>正在下载/刚发起 ⇒ 最多等 {@link #FIRST_BYTE_WAIT_MS} 拿首字节，
+     *   <li>正在下载/刚发起 ⇒ 最多等 {@code FIRST_BYTE_WAIT_FIRST_MS}
+     *       （起播后降到 {@code FIRST_BYTE_WAIT_AFTER_MS}）拿首字节，
      *       拿到就 chunked 边下边发；</li>
      *   <li>拿不到 ⇒ 302 回源，绝不阻塞。</li>
      * </ul>
@@ -595,6 +632,8 @@ public final class PrefetchManager {
             // 下一次未命中时又回到「点名才开下」的零提前量。
             schedule(s, index);
             logStatIfDue(s, index);
+            s.mediaServed = true;               // r225-B1：已把整片交给播放器，冷启动结束
+            logSeg(s, index, "hit", 0, ready.length);
             return applyRange(mime, ready, rangeHeader);
         }
         if (rangeHeader != null && !rangeHeader.isEmpty()) {
@@ -604,12 +643,15 @@ public final class PrefetchManager {
             s.stat.redirect.incrementAndGet();
             g.redirect.incrementAndGet();
             logStatIfDue(s, index);
+            markPlayerOwned(s, index);          // r225-B2β：交给播放器自取，不再重复预取
+            logSeg(s, index, "redir-range", 0, 0);
             return SegResult.redirect(s.segs.get(index - 1).url);
         }
         s.cursor = index;
         schedule(s, index);
         long t0 = System.currentTimeMillis();
-        Seg st = awaitFirstByte(s, index, FIRST_BYTE_WAIT_MS);
+        Seg st = awaitFirstByte(s, index,
+                s.mediaServed ? FIRST_BYTE_WAIT_AFTER_MS : FIRST_BYTE_WAIT_FIRST_MS);
         long waited = System.currentTimeMillis() - t0;
         s.stat.addWait(waited);
         g.addWait(waited);
@@ -617,11 +659,15 @@ public final class PrefetchManager {
             s.stat.redirect.incrementAndGet();
             g.redirect.incrementAndGet();
             logStatIfDue(s, index);
+            markPlayerOwned(s, index);          // r225-B2β：等不到首字节就 302，该片归播放器
+            logSeg(s, index, "redir", waited, 0);
             return SegResult.redirect(s.segs.get(index - 1).url);
         }
         s.stat.stream.incrementAndGet();
         g.stream.incrementAndGet();
         logStatIfDue(s, index);
+        s.mediaServed = true;                   // r225-B1：首字节已到并开始边下边发
+        logSeg(s, index, "stream", waited, st.length);
         return SegResult.stream(mime, new SegStream(s, index, st));
     }
 
@@ -631,7 +677,14 @@ public final class PrefetchManager {
      */
     private void logStatIfDue(Session s, int index) {
         long n = s.stat.req.get();
-        if (n == 0 || n % 20 != 0) {
+        if (n == 0) {
+            return;
+        }
+        // r225-B3：每 10 次评估一次预取有效性（样本够了才判，避免刚起播就误杀）
+        if (n % 10 == 0) {
+            maybeSuppress(s);
+        }
+        if (n % 20 != 0) {
             return;
         }
         LOG.i("[pref] stat tag=" + playerTag + " sk=" + shortSk(s.sk)
@@ -640,7 +693,69 @@ public final class PrefetchManager {
                 + " depth=" + s.depth
                 + " preKB=" + (prefetchRetained(s) / 1024)
                 + " bitrate=" + String.format(java.util.Locale.US, "%.2f", s.bitrateMbps)
+                + " cold=" + (s.mediaServed ? 0 : 1)
+                + " sup=" + (s.prefetchSuppressed ? 1 : 0)
                 + " " + s.stat.summary());
+    }
+
+    /**
+     * r225-B2β：把这一片标记为「播放器自己取」——之后 {@link #schedule} 不再为它排预取，
+     * {@link #download} 也不会再下第二遍。仅在本会话内有效（Seg 随淘汰/会话结束消失）。
+     */
+    private static void markPlayerOwned(Session s, int index) {
+        try {
+            synchronized (s.lock) {
+                Seg st = s.states.get(index);
+                if (st == null) {
+                    st = new Seg();
+                    s.states.put(index, st);
+                }
+                st.playerOwned = true;
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /**
+     * r225-B3：预取有效性熔断。样本 ≥ {@link #SUPPRESS_MIN_REQ} 且
+     * {@code served% < 20} + {@code redir% > 50} ⇒ 判定"预取在空跑"，本会话停止预取。
+     * 一旦置真不自动恢复（同一会话里源的行为不会突变）；换线/新会话重新评估。
+     */
+    private void maybeSuppress(Session s) {
+        if (s.prefetchSuppressed) {
+            return;
+        }
+        long r = s.stat.req.get();
+        if (r < SUPPRESS_MIN_REQ) {
+            return;
+        }
+        long dl = s.stat.dlBytes.get();
+        if (dl <= 0) {
+            return;
+        }
+        long servedPct = s.stat.servedBytes.get() * 100 / dl;
+        long redirPct = s.stat.redirect.get() * 100 / r;
+        if (servedPct < SUPPRESS_SERVED_PCT && redirPct > SUPPRESS_REDIR_PCT) {
+            s.prefetchSuppressed = true;
+            LOG.i("[pref] suppress sk=" + shortSk(s.sk) + " req=" + r
+                    + " served%=" + servedPct + " redir%=" + redirPct);
+        }
+    }
+
+    /**
+     * r225-E1：逐片决策日志（hit / stream / redir / redir-range），只在调试模式输出。
+     * 用于 A/B 与定位"这一片为什么没给预取服务"。
+     */
+    private void logSeg(Session s, int index, String d, long waitMs, long bytes) {
+        try {
+            long age = System.currentTimeMillis() - s.createdAt;
+            boolean cold = !s.mediaServed && age < COLD_WINDOW_MS;
+            LOG.d("[pref] i=" + index + " d=" + d + " wait=" + waitMs + "ms"
+                    + (bytes > 0 ? " bytes=" + bytes : "")
+                    + " cold=" + (cold ? 1 : 0)
+                    + " sup=" + (s.prefetchSuppressed ? 1 : 0));
+        } catch (Throwable ignored) {
+        }
     }
 
     private static byte[] readyData(Session s, int index) {
@@ -854,12 +969,16 @@ public final class PrefetchManager {
             }
             // ② 深度预取：铺到 from+depth 为止，并发不超过自适应窗口
             int limit = Math.min(s.segs.size(), from + Math.max(1, s.depth));
-            int cap = prefetchCap(s);
+            int cap = s.prefetchSuppressed ? 0 : prefetchCap(s);
             for (int i = from + 1; i <= limit && s.prefetchInflight < cap; i++) {
                 Seg st = s.states.get(i);
                 if (st == null) {
                     st = new Seg();
                     s.states.put(i, st);
+                }
+                // r225-B2β：已 302 交给播放器的片不再预取
+                if (st.playerOwned) {
+                    continue;
                 }
                 if (st.state == Seg.EMPTY && !st.queued) {
                     st.queued = true;
@@ -885,6 +1004,14 @@ public final class PrefetchManager {
      * 只受单 host 名额（给播放头留一个）与近期错误约束。</p>
      */
     private static int prefetchCap(Session s) {
+        // r225-B1：冷启动窗口内不预取——只下播放头点名的那一片。
+        //   理由：开播瞬间 4 条流（1 播放头 + 3 预取）共享同一条瓶颈链路；
+        //   对 HTTP/1.1 源更是"一次开 4 条 TCP+TLS"。实测 c.baisiweiting.com 1.5s 内 4 次握手。
+        if (!s.mediaServed) {
+            if (System.currentTimeMillis() - s.createdAt < COLD_WINDOW_MS) {
+                return 0;
+            }
+        }
         int cap = Math.min(PREFETCH_CONCURRENCY, MAX_PER_HOST - 1);
         if (cap < 1) {
             cap = 1;
@@ -952,8 +1079,8 @@ public final class PrefetchManager {
                     st = new Seg();
                     s.states.put(index, st);
                 }
-                if (st.state != Seg.EMPTY) {
-                    skip = true; // 已经有人在下了 / 已经下过
+                if (st.state != Seg.EMPTY || (prefetch && st.playerOwned)) {
+                    skip = true; // 已经有人在下了 / 已经下过 / 已交给播放器自取
                 } else {
                     st.state = Seg.LOADING;
                 }
