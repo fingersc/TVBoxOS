@@ -181,6 +181,22 @@ public final class NetEventListener extends EventListener {
         }
     }
 
+    /** r225（A3）：建连日志的来源标识 —— 区分这次建连是清单 / 分片 / 播放 / API / 封面。 */
+    private static String tagOf(Call call) {
+        try {
+            Object t = call.request().tag();
+            if (t instanceof String && !((String) t).isEmpty()) {
+                return (String) t;
+            }
+            okhttp3.HttpUrl u = call.request().url();
+            String p = u.encodedPath();
+            int q = p.indexOf('/', 1);
+            return u.host() + (q > 0 ? p.substring(0, q) : p);
+        } catch (Throwable t) {
+            return "?";
+        }
+    }
+
     /** r225：媒体类路径判断（只用于决定要不要补端口提示，不参与任何可用性判定）。 */
     private static boolean isMediaUrl(String path) {
         if (path == null) {
@@ -224,7 +240,7 @@ public final class NetEventListener extends EventListener {
         long cost = now() - mark(call).connectStart;
         if (cost >= SLOW_MS) {
             // v99-r91：地址直接用回调参数，不再借用实例字段（旧版借的那份可能是别的请求的）
-            LOG.i("[net] connect " + inetSocketAddress + " " + cost + "ms " + protocol);
+            LOG.i("[net] connect " + inetSocketAddress + " " + cost + "ms " + protocol + " tag=" + tagOf(call));
         }
         if (isDetailCall(call)) {
             detailConnectInProgress = false;
@@ -243,7 +259,7 @@ public final class NetEventListener extends EventListener {
     public void connectFailed(Call call, InetSocketAddress inetSocketAddress, Proxy proxy,
                               Protocol protocol, IOException ioe) {
         long cost = now() - mark(call).connectStart;
-        LOG.i("[net] connectFailed " + inetSocketAddress + " after " + cost + "ms " + ioe);
+        LOG.i("[net] connectFailed " + inetSocketAddress + " after " + cost + "ms " + ioe + " tag=" + tagOf(call));
         // r213：单条路由失败不代表整次建连结束 —— 双栈场景下 OkHttp 会换下一条路由再试，
         //   紧跟着还会有 connectStart，把标记重新置起来。这里先清掉，避免「已失败还显示在建连」。
         if (isDetailCall(call)) {
@@ -279,7 +295,7 @@ public final class NetEventListener extends EventListener {
         Mark m = mark(call);
         long cost = now() - m.tlsStart;
         if (cost >= SLOW_MS) {
-            LOG.i("[net] tls " + m.tlsHost + " " + cost + "ms");
+            LOG.i("[net] tls " + m.tlsHost + " " + cost + "ms tag=" + tagOf(call));
         }
     }
 

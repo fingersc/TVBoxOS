@@ -71,6 +71,23 @@ public class OkGoHelper {
             + "{\"name\": \"360\", \"url\": \"https://doh.360.cn/dns-query\"}"
             + "]";
     static OkHttpClient ItvClient = null;
+
+    // ==================== r225（A2）：全应用共用一套"连接身份" ====================
+    //
+    // 问题：OkHttp 的 Address 相等性按**实例**比较 sslSocketFactory 与 dns，而本类此前
+    //   · 四处各自 new CustomDns()；
+    //   · setOkHttpSsl() 每次调用都 new 一套 TrustManager + SSLSocketFactoryCompat；
+    //   · initExoOkHttpClient() 又显式 new 一个新的 ConnectionPool；
+    //   ⇒ 清单抓取（OkGo/defaultClient）、分片预取与播放器（ItvClient）虽然连同一个 host，
+    //     却永远无法复用同一条 TCP/TLS 连接。
+    //   实测（22:56 日志）：同一 host 在 1.5s 内出现 4~5 次 TLS 握手，单次 0.3–2.9s。
+    //
+    // 治法：池 / Dns / SSL 工厂都收敛成单例，三个 build 点全部引用，Address 才真正相等。
+    private static final ConnectionPool SHARED_POOL = new ConnectionPool(12, 5, TimeUnit.MINUTES);
+    private static final CustomDns SHARED_DNS = new CustomDns();
+    /** 懒初始化的共享 SSL 身份（setOkHttpSsl 内第一次调用时创建）。 */
+    private static volatile SSLSocketFactory sSharedSslFactory;
+    private static volatile X509TrustManager sSharedTrustManager;
     private static OkProxySelector proxySelector = null;
     private static ProxyAuthenticator proxyAuthenticator = null;
 
@@ -153,7 +170,7 @@ public class OkGoHelper {
         //     提到 10 —— 不设更高是刻意的：单片源并发过高会互相抢带宽，
         //     对慢源反而不利（每个连接分到的速率更低，更易触发欠载）。
         try {
-            builder.connectionPool(new ConnectionPool(12, 5, TimeUnit.MINUTES));
+            builder.connectionPool(SHARED_POOL);   // r225（A2）：与 API/清单共用同一连接池
             builder.connectTimeout(CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS);   // 15s → 8s
             // P1-2（r153）：readTimeout 30s → 10s。
             //   30s 的语义是「一个分片请求挂 30s 才判失败」——对慢源/死源就是一次
@@ -177,7 +194,7 @@ public class OkGoHelper {
         }
 
 //        builder.dns(dnsOverHttps);
-        builder.dns(new CustomDns());
+        builder.dns(SHARED_DNS);
         builder.eventListener(new NetEventListener());
         ItvClient=builder.build();
 
@@ -390,7 +407,7 @@ public class OkGoHelper {
      * "上次哪个地址真连通过"的证据（仍然只排序、不删除）。</p>
      */
     public static Dns imageDns() {
-        return new CustomDns();
+        return SHARED_DNS;   // r225（A2）：与 API/播放共用同一实例，图片也能复用到已建好的连接
     }
 
     /**
@@ -472,7 +489,8 @@ public class OkGoHelper {
         builder.writeTimeout(DEFAULT_MILLISECONDS, TimeUnit.MILLISECONDS);     // 写：20s 不动
         builder.connectTimeout(CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS);     // 连：20s → 8s
 
-        builder.dns(new CustomDns());
+        builder.connectionPool(SHARED_POOL);   // r225（A2）
+        builder.dns(SHARED_DNS);
         builder.proxySelector(proxySelector());
         builder.proxyAuthenticator(proxyAuthenticator());
         // v87：网络分段计时（DNS/建连/TLS/TTFB），只在慢时打印
@@ -512,7 +530,8 @@ public class OkGoHelper {
         builder.writeTimeout(DEFAULT_MILLISECONDS, TimeUnit.MILLISECONDS);     // 写：20s 不动
         builder.connectTimeout(CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS);     // 连：20s → 8s
 
-        builder.dns(new CustomDns());
+        builder.connectionPool(SHARED_POOL);   // r225（A2）
+        builder.dns(SHARED_DNS);
         builder.proxySelector(proxySelector());
         builder.proxyAuthenticator(proxyAuthenticator());
         builder.eventListener(new NetEventListener());
@@ -552,24 +571,29 @@ public class OkGoHelper {
 
     private static synchronized void setOkHttpSsl(OkHttpClient.Builder builder) {
         try {
-            // 自定义一个信任所有证书的TrustManager，添加SSLSocketFactory的时候要用到
-            final X509TrustManager trustAllCert =
-                    new X509TrustManager() {
-                        @Override
-                        public void checkClientTrusted(java.security.cert.X509Certificate[] chain, String authType) throws CertificateException {
-                        }
+            // r225（A2）：TrustManager / SSLSocketFactory 只建一次并共用。
+            //   OkHttp 的 Address 相等性按**实例**比较 sslSocketFactory —— 每次 new 一套的话，
+            //   即使池子相同也永远匹配不上，连接复用会静默失效（这正是清单→分片反复握手的原因之一）。
+            if (sSharedSslFactory == null || sSharedTrustManager == null) {
+                final X509TrustManager trustAllCert =
+                        new X509TrustManager() {
+                            @Override
+                            public void checkClientTrusted(java.security.cert.X509Certificate[] chain, String authType) throws CertificateException {
+                            }
 
-                        @Override
-                        public void checkServerTrusted(java.security.cert.X509Certificate[] chain, String authType) throws CertificateException {
-                        }
+                            @Override
+                            public void checkServerTrusted(java.security.cert.X509Certificate[] chain, String authType) throws CertificateException {
+                            }
 
-                        @Override
-                        public java.security.cert.X509Certificate[] getAcceptedIssuers() {
-                            return new java.security.cert.X509Certificate[]{};
-                        }
-                    };
-            final SSLSocketFactory sslSocketFactory = new SSLSocketFactoryCompat(trustAllCert);
-            builder.sslSocketFactory(sslSocketFactory, trustAllCert);
+                            @Override
+                            public java.security.cert.X509Certificate[] getAcceptedIssuers() {
+                                return new java.security.cert.X509Certificate[]{};
+                            }
+                        };
+                sSharedTrustManager = trustAllCert;
+                sSharedSslFactory = new SSLSocketFactoryCompat(trustAllCert);
+            }
+            builder.sslSocketFactory(sSharedSslFactory, sSharedTrustManager);
             builder.hostnameVerifier(HttpsUtils.UnSafeHostnameVerifier);
         } catch (Exception e) {
             throw new RuntimeException(e);

@@ -168,7 +168,9 @@ public final class PrefetchManager {
         public String summary() {
             long r = req.get();
             long w = waitMs.get();
-            double mb = dlBytes.get() / 1024.0 / 1024.0;
+            long dl = dlBytes.get();
+            long sv = servedBytes.get();
+            double mb = dl / 1024.0 / 1024.0;
             return "req=" + r
                     + " hit=" + hit.get()
                     + " stream=" + stream.get()
@@ -177,8 +179,12 @@ public final class PrefetchManager {
                     + " dlMB=" + String.format(java.util.Locale.US, "%.1f", mb)
                     + " waitAvg=" + (r > 0 ? (w / r) : 0) + "ms"
                     + " waitMax=" + waitMaxMs.get() + "ms"
-                    + " servedMB=" + String.format(java.util.Locale.US, "%.1f", servedBytes.get() / 1024.0 / 1024.0)
-                    + " dupMB=" + String.format(java.util.Locale.US, "%.1f", dupBytes.get() / 1024.0 / 1024.0);
+                    + " servedMB=" + String.format(java.util.Locale.US, "%.1f", sv / 1024.0 / 1024.0)
+                    + " dupMB=" + String.format(java.util.Locale.US, "%.1f", dupBytes.get() / 1024.0 / 1024.0)
+                    // r225（A4）：预取有效性判据。served% 低 + redir% 高 ⇒ 预取在"白下"
+                    //   （实测 22:33 会话 dlMB=15.1 / servedMB=0.7 = 4.6%、redir 3/4）。
+                    + " served%=" + (dl > 0 ? (sv * 100 / dl) : 0)
+                    + " redir%=" + (r > 0 ? (redirect.get() * 100 / r) : 0);
         }
     }
 
@@ -1111,10 +1117,17 @@ public final class PrefetchManager {
             if (total == 0) {
                 throw new IOException("empty segment");
             }
-            if (st.grow.length == total) {
-                return st.grow;
+            // r225（A1）：st.grow 可能已被 releaseSeg() / releaseReader() / abort() 置 null，
+            //   旧代码在 s.lock 之外读 st.grow.length ⇒ NullPointerException（"Attempt to get length of null array"）。
+            //   真机已两次复现（Log-1 20:56:40 seg 636/637、Log-3 21:36:17 seg 411）：
+            //   整片字节其实已经收完，却因为这个 NPE 走 catch → 置回 EMPTY → 再下一遍，白烧带宽。
+            //   改为锁内取引用：要么正常返回，要么抛语义明确的 "buffer released"。
+            synchronized (s.lock) {
+                if (st.grow == null) {
+                    throw new IOException("buffer released");
+                }
+                return st.grow.length == total ? st.grow : Arrays.copyOf(st.grow, total);
             }
-            return Arrays.copyOf(st.grow, total);
         } finally {
             resp.close();
         }
