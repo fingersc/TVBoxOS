@@ -94,7 +94,14 @@ public final class PrefetchManager {
      * 首片调大只会把"死源"的等待拉长，反而更晚 302 回源。</p>
      */
     private static final long FIRST_BYTE_WAIT_FIRST_MS = 1500;
-    private static final long FIRST_BYTE_WAIT_AFTER_MS = 800;
+    /**
+     * r225-B4 已回退（2026-11-15 23:35 日志实证）：起播后从 1500 降到 800 **会制造卡顿**。
+     * 该轮 4 次「起播后卡顿」（3507 / 2149 / 2258 / 4935ms）**全部**紧跟在一次
+     * {@code d=redir wait=80x} 之后 —— 800ms 一到就把播放器踢回源站，此后它只能自己
+     * 串行下载，慢源因此更慢，缓冲吃穿即卡；而 cold=1（1500ms 档）的会话一次都没卡。
+     * 故两档统一回 1500。
+     */
+    private static final long FIRST_BYTE_WAIT_AFTER_MS = 1500;
     /**
      * r225-B1：冷启动窗口。会话创建后这段时间内不预取，只下播放头点名的那一片——
      * 避免 4 条流（1 播放头 + 3 预取）去抢同一条瓶颈链路、或对 H1 源一次开 4 条连接。
@@ -992,6 +999,33 @@ public final class PrefetchManager {
         }
         for (final Integer i : pre) {
             submitDownload(s, i, true);
+        }
+    }
+
+    /**
+     * r225-D1：最近活跃会话的估算码率（Mbps），未知返回 0。
+     *
+     * <p>预取在每次下载完一片后用 {@code 片字节*8/EXTINF时长} 估出 {@code s.bitrateMbps}，
+     * 这是 HLS 源唯一可靠的「内容码率」来源（清单无 BANDWIDTH、Exo 在代理路径下不给 media 时长）。
+     * Exo 侧 {@code [seg]} 的 {@code segKbps} 拿不到时用它补位，避免 {@code cls} 永远是 unknown。</p>
+     */
+    public static double currentBitrateMbps() {
+        try {
+            PrefetchManager m = get();
+            if (m == null) {
+                return 0;
+            }
+            double best = 0;
+            synchronized (m.sessions) {
+                for (Session s : m.sessions.values()) {
+                    if (s != null && s.bitrateMbps > best) {
+                        best = s.bitrateMbps;
+                    }
+                }
+            }
+            return best;
+        } catch (Throwable t) {
+            return 0;
         }
     }
 

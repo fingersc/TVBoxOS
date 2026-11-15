@@ -17,6 +17,11 @@ public final class HttpSegStats {
     private static long msSum;   // 累计耗时（ms）
     private static long maxMs;   // 单次最长耗时
     private static long slow2s;  // 单次 >=2000ms 的次数
+    /**
+     * r225-C1：单调累计的媒体分片字节数 —— 窗口 {@link #consume()}/{@link #reset()} <b>都不清零</b>。
+     * 起播看门狗用它判断「这 10s 里到底有没有字节进来」（字节可判定，"PREPARING 状态"不可判定）。
+     */
+    private static long totalBytesEver;
 
     private HttpSegStats() {
     }
@@ -27,6 +32,7 @@ public final class HttpSegStats {
         }
         n++;
         bytes += byteCount;
+        totalBytesEver += byteCount;
         msSum += elapsedMs;
         if (elapsedMs > maxMs) {
             maxMs = elapsedMs;
@@ -57,5 +63,13 @@ public final class HttpSegStats {
 
     public static synchronized int peekCount() {
         return (int) n;
+    }
+
+    /**
+     * r225-C1：进程启动以来累计下载的媒体分片字节（单调递增，不受窗口清零影响）。
+     * 调用方记录两次快照相减，即得"这段时间里进来多少字节"。
+     */
+    public static synchronized long totalBytesEver() {
+        return totalBytesEver;
     }
 }

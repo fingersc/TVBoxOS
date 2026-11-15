@@ -183,6 +183,21 @@ public class PlayFragment extends BaseLazyFragment {
     private static final int MAX_BUFFERING_GRACE = 1;
 
     /*
+     * ★ r225-C1：起播「进度感知」宽限。
+     *
+     * 为什么需要：r218b 撤掉「PREPARING 3s / dither 500ms」两个分支是对的 —— 它们只看
+     *   **播放器状态**，无法区分「慢但在连」和「彻底不通」，实测四次超时一次没救下、净亏 7s。
+     *   本轮补上当时缺的**可判定信号：字节增量**。状态不可判定，字节可判定。
+     *
+     * 判据：本轮看门狗武装后，HttpSegStats 的累计媒体字节同比涨了 ≥64KB，且播放器仍在
+     *   STATE_PREPARING（已拿到 URL、正在取首片、还没出画面）⇒ 允许再等 5s，**最多一次**。
+     *   最坏总等待 10s → 15s；只有"真的有字节在进"才触发，"彻底不通"仍是 10s 判死。
+     */
+    private static final long PROGRESS_GRACE_BYTES = 64 * 1024L;
+    private static final long PROGRESS_GRACE_MS = 5000L;
+    private static final int MAX_PROGRESS_GRACE = 1;
+
+    /*
      * ★ r218b（方案 A）：r218 的「PREPARING 3s 短容忍」与「dither 500ms 复查」已全部撤除。
      *
      * 真机 1442 日志（r218a 构建）实测：两者串联后每次超时都是
@@ -2296,6 +2311,10 @@ public class PlayFragment extends BaseLazyFragment {
      * 否则切到新源后会继承上一个源用掉的额度，等于永久少一次兜底。</p>
      */
     private int bufferingGraceCount;
+    /** ★ r225-C1：本轮起播已用掉的「进度感知宽限」次数（上限 {@link #MAX_PROGRESS_GRACE}）。 */
+    private int progressGraceCount;
+    /** ★ r225-C1：本轮看门狗武装时的累计字节快照，用于判断这段时间是否真有字节进入。 */
+    private long progressGraceBaseBytes;
     /**
      * ★ r218：本轮是否已经把播放地址交给播放器（即打过 {@code [vod] start}）。
      * 仅用于日志排查（{@code switchTimeout} 那行标出本轮走到过哪一步）；
@@ -3341,6 +3360,7 @@ public class PlayFragment extends BaseLazyFragment {
         stallSwitchAllowed = true;
         // ★ r215：新一轮起播重置容忍额度（不继承上一个源用掉的次数）。
         bufferingGraceCount = 0;
+        progressGraceCount = 0;
         // ★ r218：本轮地址标记随新一轮清零（仅日志用；判死逻辑见 r218b 注释）。
         roundUrlDelivered = false;
         urlFoundAtMs = 0L;
@@ -3617,6 +3637,9 @@ public class PlayFragment extends BaseLazyFragment {
         //   所以 r218 把它砍到 6s 是砍错了闸门：实测 17 次成功起播里有 2 次首帧 > 9.4s
         //   （9474ms 靠 dither 窗口 18ms 之差救下、10040ms 靠一次中途重排意外救下），
         //   属于「砍了不该砍的」。决策 B 要收紧的是「无地址」那条闸门，另开一版再动。
+        // ★ r225-C1：每轮武装时记下字节快照并清零进度宽限计数（每轮最多用一次）。
+        progressGraceBaseBytes = xyz.doikki.videoplayer.exo.HttpSegStats.totalBytesEver();
+        progressGraceCount = 0;
         rearmSwitchLinePlayTimeout(SWITCH_LINE_PLAY_TIMEOUT_MS);
     }
 
@@ -3734,6 +3757,7 @@ public class PlayFragment extends BaseLazyFragment {
         everPlayedThisCycle = true;
         // ★ r215：真出画面了 ⇒ 容忍额度作废（本轮已成功，不该再占着额度）。
         bufferingGraceCount = 0;
+        progressGraceCount = 0;
         cancelPlayTimeout();
         recordPlaybackReady("firstFrame");
         // ★ v4.2.6：首帧到达才让详情页落历史 —— 详情页的 jumpToPlay() 现在只挂起写入，
@@ -4338,6 +4362,20 @@ public class PlayFragment extends BaseLazyFragment {
         if (isPlaybackStrictlyStarted()) {
             cancelPlayTimeout();
             hideTipOnUiThread();
+            return;
+        }
+        // ①.5 ★ r225-C1：还没出画面，但**这一轮确实有字节进来**、且播放器仍停在 PREPARING
+        //    （已拿 URL、正在取首片）⇒ 这是"慢但在连"，给一次有界宽限再等 5s。
+        //    与 r218b 撤掉的两个分支的区别：这里判的是**字节增量**（可判定），不是状态（不可判定）。
+        long graceBytes = xyz.doikki.videoplayer.exo.HttpSegStats.totalBytesEver() - progressGraceBaseBytes;
+        if (state == VideoView.STATE_PREPARING
+                && graceBytes >= PROGRESS_GRACE_BYTES
+                && progressGraceCount < MAX_PROGRESS_GRACE) {
+            progressGraceCount++;
+            progressGraceBaseBytes += graceBytes;      // 下一轮只认新增字节
+            LOG.i("echo-switchLinePlay extend(progress) " + progressGraceCount + "/" + MAX_PROGRESS_GRACE
+                    + " bytes=" + (graceBytes / 1024) + "KB state=" + state);
+            rearmSwitchLinePlayTimeout(PROGRESS_GRACE_MS);
             return;
         }
         // ② 还没出过画面，但播放器已经建连并在缓冲（PREPARED/BUFFERED/BUFFERING）⇒

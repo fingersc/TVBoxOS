@@ -254,9 +254,28 @@ public class ExoPlayer extends ExoMediaPlayer {
         // segKbps：内容码率（bytes*8/覆盖的媒体时长），拿不到按声明码率
         long contentKbps = (segWinMediaMs > 0 && segWinBytes > 0) ? segWinBytes * 8 / segWinMediaMs
                 : (segDeclaredBitrate > 0 ? segDeclaredBitrate / 1000 : -1);
+        // r225-D1：仍拿不到就退「预取侧估算码率」（片字节/EXTINF 时长），最后才退 bwEstimate*0.8。
+        //   代理路径下 Exo 不给 media 时长、清单又无 BANDWIDTH，否则 segKbps 恒 -1、cls 恒 unknown，
+        //   r153 定的「慢速型/抖动型」判据在 HLS 源上就完全失效。
+        String bitrateSrc = "media";
+        if (contentKbps <= 0) {
+            double est = com.github.tvbox.osc.server.PrefetchManager.currentBitrateMbps();
+            if (est > 0) {
+                contentKbps = (long) (est * 1000);
+                bitrateSrc = "pref";
+            }
+        }
+        if (contentKbps <= 0 && segLastBwEstimate > 0) {
+            contentKbps = (long) (segLastBwEstimate / 1000.0 * 0.8);
+            bitrateSrc = "bw";
+        }
         // 分类：slow=真实吞吐撑不住内容码率；jitter=吞吐够但有单段>2s停顿；good=都好
         String cls;
-        if (dlN <= 0 || contentKbps <= 0 || dlKbps <= 0) {
+        if (n <= 0) {
+            // r225-D1：本窗口没有媒体分片（只有 manifest/init）⇒ 不下结论标 na，
+            //   不再用 unknown 把上一窗口的 media 结论一起冲掉。
+            cls = "na";
+        } else if (dlN <= 0 || contentKbps <= 0 || dlKbps <= 0) {
             cls = "unknown";
         } else if (dlKbps * 100 < contentKbps * 90) {
             cls = "slow";
@@ -272,7 +291,8 @@ public class ExoPlayer extends ExoMediaPlayer {
                 + " avg=" + avg + "ms max=" + max + "ms slow2s=" + slow2
                 + " segKbps=" + contentKbps
                 + " dlKbps=" + dlKbps
-                + " bwEstKbps=" + (segLastBwEstimate > 0 ? segLastBwEstimate / 1000 : -1));
+                + " bwEstKbps=" + (segLastBwEstimate > 0 ? segLastBwEstimate / 1000 : -1)
+                + " segSrc=" + bitrateSrc);
         segWinCount = 0;
         segWinSumMs = 0;
         segWinMediaMs = 0;
