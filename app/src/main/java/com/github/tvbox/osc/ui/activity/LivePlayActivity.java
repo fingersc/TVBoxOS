@@ -2613,12 +2613,22 @@ public class LivePlayActivity extends BaseActivity {
                         // 起播阶段（还没出画面）直接换线路，播放中才先换播放器
                         hideSwitchChannelSnapshot();
                         // r226-P5：记下"这次错误是不是 IO/传输类"（r225 已在 ExoMediaPlayer 记好，3s 窗口）
-                        //   只在真正的 STATE_ERROR 采信；正常播放结束（STATE_PLAYBACK_COMPLETED）不采信，避免用旧分类。
+                        //   只在真正的 STATE_ERROR 且当前确实是 EXO 时采信；
+                        //   lastErrorWasIo=false 有"真 non-io"和"没有分类"两种含义，必须用 age + exoNow 区分，
+                        //   否则 IJK 报错会被误判成解码错误而去换内核。
                         boolean isRealError = playState == VideoView.STATE_ERROR;
-                        liveErrorClassIo = isRealError && mVideoView != null
+                        boolean exoNow = true;
+                        try {
+                            exoNow = livePlayerManager == null || livePlayerManager.getLivePlayerType() == 2;
+                        } catch (Throwable ignored) {
+                        }
+                        boolean classKnown = isRealError && exoNow
+                                && xyz.doikki.videoplayer.exo.ExoMediaPlayer.lastErrorAgeMs() <= 3000L;
+                        liveErrorClassIo = classKnown
                                 && xyz.doikki.videoplayer.exo.ExoMediaPlayer.lastErrorWasIo(3000L);
-                        liveErrorClassAt = isRealError ? System.currentTimeMillis() : 0L;
-                        LOG.i("[live] error class=" + (isRealError ? (liveErrorClassIo ? "io" : "non-io") : "none")
+                        liveErrorClassAt = classKnown ? System.currentTimeMillis() : 0L;
+                        LOG.i("[live] error class=" + (!isRealError ? "none"
+                                : (classKnown ? (liveErrorClassIo ? "io" : "non-io") : "none"))
                                 + " firstFrame=" + liveFirstFrameShown);
                         long failDelay = delayForLiveFailure();
                         mSwitchTimerReason = "error-" + failDelay;

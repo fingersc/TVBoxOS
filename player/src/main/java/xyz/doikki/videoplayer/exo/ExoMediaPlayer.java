@@ -375,6 +375,21 @@ public class ExoMediaPlayer extends AbstractPlayer implements Player.Listener {
     // 让 PlayFragment 决定是"只换线"还是"允许换内核"。分类与换线/翻族逻辑完全解耦。
     private static volatile boolean sLastErrorIo;
     private static volatile long sLastErrorAt;
+    /**
+     * r226-fix：最近一次播放异常的原始对象。必须留着它，因为"上报给上层"有<b>两个</b>出口
+     * （正常失败路径 + 翻族看门狗超时路径），后者拿不到 PlaybackException，
+     * 只能靠这里存的引用重新算分类 —— 否则那条路会把 404 误报成 non-io（2202 日志实证）。
+     */
+    private volatile Throwable mLastErrorCause;
+
+    /** 任何"上报给上层"的出口都必须走这里，先刷新分类再回调。 */
+    private void notifyErrorToUpper() {
+        sLastErrorIo = isIoLikeError(mLastErrorCause);
+        sLastErrorAt = android.os.SystemClock.elapsedRealtime();
+        if (mPlayerEventListener != null) {
+            mPlayerEventListener.onError();
+        }
+    }
 
     /**
      * r225：最近一次交给上层的播放器错误是否属于 IO/传输类（{@code maxAgeMs} 内有效）。
@@ -387,6 +402,20 @@ public class ExoMediaPlayer extends AbstractPlayer implements Player.Listener {
             return false;
         }
         return android.os.SystemClock.elapsedRealtime() - sLastErrorAt <= maxAgeMs;
+    }
+
+    /**
+     * r226-fix：最近一次上报错误的年龄（ms）；从未上报返回 {@link Long#MAX_VALUE}。
+     *
+     * <p>为什么需要它：{@link #lastErrorWasIo} 返回 false 有<b>两种</b>含义 ——
+     * ①"确实是解码类错误"；②"根本没有分类"（IJK 报错、或标记过期）。
+     * 上层必须能区分这两者，否则会把 IJK 的报错误判成"解码错误"而去换内核。</p>
+     */
+    public static long lastErrorAgeMs() {
+        if (sLastErrorAt <= 0) {
+            return Long.MAX_VALUE;
+        }
+        return android.os.SystemClock.elapsedRealtime() - sLastErrorAt;
     }
 
     /** 异常链里出现 {@link java.io.IOException}，或 errorCode 落在 {@code ERROR_CODE_IO_*} 区间（2000–2999）。 */
@@ -410,6 +439,7 @@ public class ExoMediaPlayer extends AbstractPlayer implements Player.Listener {
     @Override
     public void onPlayerError(PlaybackException error) {
         PlayLog.e("echo-Exo player error: " + currentPlayPath, error);
+        mLastErrorCause = error;          // r226-fix：供翻族看门狗那条出口重新分类
         if (mFlipAbandoned) {
             // v99-r85：watchdog 已判定翻族失败并把错误交回上层了，
             // 这里吞掉 Exo 迟到的回调，否则会重复触发一次换线
@@ -429,12 +459,8 @@ public class ExoMediaPlayer extends AbstractPlayer implements Player.Listener {
         if (isTransportError(error) && dropFamilyOnTransportError()) {
             return;
         }
-        // r225：到这里才是"真正交回上层"的错误 —— 记下分类供 PlayFragment 判"换内核有没有意义"。
-        sLastErrorIo = isIoLikeError(error);
-        sLastErrorAt = android.os.SystemClock.elapsedRealtime();
-        if (mPlayerEventListener != null) {
-            mPlayerEventListener.onError();
-        }
+        // r225/r226-fix：真正交回上层 —— 统一走 notifyErrorToUpper()（内部刷新分类后再回调）
+        notifyErrorToUpper();
     }
 
     /**
@@ -613,9 +639,8 @@ public class ExoMediaPlayer extends AbstractPlayer implements Player.Listener {
                         + " no frame in " + FLIP_BOOT_WATCHDOG_MS + "ms => switch source, no record kept"
                         + " host=" + host);
                 // 换线不等探测：探测在后台跑，只用来决定"下次先试哪个地址"。
-                if (mPlayerEventListener != null) {
-                    mPlayerEventListener.onError();
-                }
+                // r226-fix：走统一出口 —— 否则这里上报的错误分类是旧值（2202 日志里 404 被误报 non-io）
+                notifyErrorToUpper();
                 DualStackProbe.probeAsync(host, port, targetFamily, new DualStackProbe.Callback() {
                     @Override
                     public void onResult(DualStackProbe.Result r) {
