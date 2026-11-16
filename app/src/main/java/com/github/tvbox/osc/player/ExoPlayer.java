@@ -254,9 +254,10 @@ public class ExoPlayer extends ExoMediaPlayer {
         // segKbps：内容码率（bytes*8/覆盖的媒体时长），拿不到按声明码率
         long contentKbps = (segWinMediaMs > 0 && segWinBytes > 0) ? segWinBytes * 8 / segWinMediaMs
                 : (segDeclaredBitrate > 0 ? segDeclaredBitrate / 1000 : -1);
-        // r225-D1：仍拿不到就退「预取侧估算码率」（片字节/EXTINF 时长），最后才退 bwEstimate*0.8。
+        // r225-D1：仍拿不到就退「预取侧估算码率」（片字节/EXTINF 时长）。
         //   代理路径下 Exo 不给 media 时长、清单又无 BANDWIDTH，否则 segKbps 恒 -1、cls 恒 unknown，
         //   r153 定的「慢速型/抖动型」判据在 HLS 源上就完全失效。
+        //   r226-P4：**删掉原 bwEstimate*0.8 兜底** —— 那是吞吐不是内容码率，直播（无 media 时长）会被判成 good。
         String bitrateSrc = "media";
         if (contentKbps <= 0) {
             double est = com.github.tvbox.osc.server.PrefetchManager.currentBitrateMbps();
@@ -264,10 +265,6 @@ public class ExoPlayer extends ExoMediaPlayer {
                 contentKbps = (long) (est * 1000);
                 bitrateSrc = "pref";
             }
-        }
-        if (contentKbps <= 0 && segLastBwEstimate > 0) {
-            contentKbps = (long) (segLastBwEstimate / 1000.0 * 0.8);
-            bitrateSrc = "bw";
         }
         // 分类：slow=真实吞吐撑不住内容码率；jitter=吞吐够但有单段>2s停顿；good=都好
         String cls;

@@ -203,6 +203,12 @@ public class LivePlayActivity extends BaseActivity {
     private int currentLiveChangeSourceTimes = 0;
     private boolean allowLiveSwitchPlayer = true;
     /**
+     * r226-P5：最近一次 STATE_ERROR 是否属于 IO/传输类（来自 r225 的 ExoMediaPlayer 分类，3s 有效）。
+     * 用途：已出画后失败时，IO 类直接换源（不换引擎、不做探测），解码类直接换引擎；无分类信息才走原有探测。
+     */
+    private boolean liveErrorClassIo;
+    private long liveErrorClassAt;
+    /**
      * 本频道已自动换过几次播放器（换台时归零）。
      *
      * <p>上限 2 次 = 最多三种组合：原播放器 → 另一个硬解引擎 → 软解兜底。
@@ -251,7 +257,9 @@ public class LivePlayActivity extends BaseActivity {
     /** 起播失败的重试间隔：源侧失败判定很快（实测 80ms），没必要空等 3.5s。 */
     private static final long LIVE_RETRY_BOOT_FAIL_MS = 800L;
     /** v79：起播阶段的最长等待（配置再大也不超过它），出画面后仍按配置 */
-    private static final long LIVE_BOOT_TIMEOUT_MAX_MS = 15_000L;
+    private static final long LIVE_BOOT_TIMEOUT_MAX_MS = 12_000L;   // r226：15s→12s（本场成功起播最长 9.7s，留 2.3s 余量）
+    /** r226-P1b：换引擎（同一 URL）后的首帧预算——不退回起播预算，避免"一次抖动黑 30s"。 */
+    private static final long LIVE_AFTER_SWITCH_BOOT_MS = 8_000L;
     /** v81：同线路重连的等待时间 */
     /** 播放中失败的重试间隔：给网络一点恢复时间，沿用原节奏。 */
     private static final long LIVE_RETRY_PLAYING_FAIL_MS = 3500L;
@@ -2162,8 +2170,12 @@ public class LivePlayActivity extends BaseActivity {
     }
 
     private void armLiveBootTimeout() {
+        armLiveBootTimeout(liveBootTimeoutMs());
+    }
+
+    /** r226-P1b：按指定预算武装（仅"换引擎后"一轮使用 {@link #LIVE_AFTER_SWITCH_BOOT_MS}）。 */
+    private void armLiveBootTimeout(long ms) {
         mHandler.removeCallbacks(mConnectTimeoutChangeSourceRun);
-        long ms = liveBootTimeoutMs();
         mSwitchTimerReason = "arm-" + ms;
         LOG.i("[live] arm boot timeout " + ms + "ms");
         mHandler.postDelayed(mConnectTimeoutChangeSourceRun, ms);
@@ -2600,6 +2612,14 @@ public class LivePlayActivity extends BaseActivity {
                         // 错误或播放结束状态：先判定失败发生在哪个阶段 ——
                         // 起播阶段（还没出画面）直接换线路，播放中才先换播放器
                         hideSwitchChannelSnapshot();
+                        // r226-P5：记下"这次错误是不是 IO/传输类"（r225 已在 ExoMediaPlayer 记好，3s 窗口）
+                        //   只在真正的 STATE_ERROR 采信；正常播放结束（STATE_PLAYBACK_COMPLETED）不采信，避免用旧分类。
+                        boolean isRealError = playState == VideoView.STATE_ERROR;
+                        liveErrorClassIo = isRealError && mVideoView != null
+                                && xyz.doikki.videoplayer.exo.ExoMediaPlayer.lastErrorWasIo(3000L);
+                        liveErrorClassAt = isRealError ? System.currentTimeMillis() : 0L;
+                        LOG.i("[live] error class=" + (isRealError ? (liveErrorClassIo ? "io" : "non-io") : "none")
+                                + " firstFrame=" + liveFirstFrameShown);
                         long failDelay = delayForLiveFailure();
                         mSwitchTimerReason = "error-" + failDelay;
                         mHandler.postDelayed(mConnectTimeoutChangeSourceRun, failDelay);
@@ -2663,7 +2683,8 @@ public class LivePlayActivity extends BaseActivity {
         mVideoView.setUrl(retryUrl, liveChannelHeader());
         mVideoView.start();
         // v80：换播放器同样是"重新起播"，也要排兜底（否则新引擎不回调状态时又卡住）
-        armLiveBootTimeout();
+        // r226-P1b：换引擎后的首帧只给 8s，不退回 12s 起播预算（否则一次抖动会被放大成 30s 黑屏）
+        armLiveBootTimeout(LIVE_AFTER_SWITCH_BOOT_MS);
         return true;
     }
 
@@ -2687,6 +2708,23 @@ public class LivePlayActivity extends BaseActivity {
                 //      不做 2 秒探测、不换播放器：IPTV 首包本来就慢，探测必然误判"线路不通"，
                 //      提前取消请求还会打断服务端的建流过程。
                 LOG.i("[live] switch source (not ready, reason=" + mSwitchTimerReason + ")");
+                switchToNextLiveSource();
+                return;
+            }
+            // r226-P5：错误类型已知时按类型直接分流——省掉 2s 探测，也避免"可达 ≠ 能播"白换一次引擎。
+            //   只认 reason=error-* 的排期；preparing/arm-* 没有错误码，一律走下面的原有探测路径。
+            boolean classKnown = mSwitchTimerReason != null && mSwitchTimerReason.startsWith("error-")
+                    && System.currentTimeMillis() - liveErrorClassAt <= 3000L;
+            if (classKnown && liveErrorClassIo) {
+                LOG.i("[live] io error -> switch source (skip probe)");
+                switchToNextLiveSource();
+                return;
+            }
+            if (classKnown && !liveErrorClassIo) {
+                LOG.i("[live] decode error -> switch player (skip probe)");
+                if (switchLivePlayerAndReplay()) {
+                    return;
+                }
                 switchToNextLiveSource();
                 return;
             }

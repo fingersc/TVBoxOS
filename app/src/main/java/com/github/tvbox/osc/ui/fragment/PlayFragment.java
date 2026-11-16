@@ -1790,6 +1790,12 @@ public class PlayFragment extends BaseLazyFragment {
         } catch (Throwable th) {
 
         }
+        // r226：让日志能直接看到"这次起播用的是哪个引擎"（切站走这里重建配置）
+        try {
+            LOG.i("echo-player cfg init pl=" + mVodPlayerCfg.optInt("pl", 2)
+                    + " src=" + (sourceKey == null ? "" : sourceKey));
+        } catch (Throwable ignored) {
+        }
         mController.setPlayerConfig(mVodPlayerCfg);
     }
 
@@ -2459,6 +2465,37 @@ public class PlayFragment extends BaseLazyFragment {
         }
     }
 
+    /**
+     * r226：换线/换源后把播放器引擎重置为「该源的默认」。
+     *
+     * <p>默认 = {@code sourceBean.getPlayerType()}（源声明）&gt; {@code HawkConfig.PLAY_TYPE}（全局，默认 2=EXO）。
+     * 目的：不让上一条线路/上一部片残留的引擎（含自动降级、甚至手动选择）带到新线路。</p>
+     *
+     * <p>切站（新 VodInfo → 新 PlayFragment）本来就会重建配置，无需本方法；本方法只补「同一 VodInfo 换线」这个缺口。
+     * 重置后 {@code hasAutoSwitchedPlayer=false}，新线路若仍失败，自动降级照常可用。</p>
+     */
+    private void resetPlayerEngineForNewSource() {
+        try {
+            if (mVodPlayerCfg == null) return;
+            int def = -1;
+            try {
+                def = sourceBean == null ? -1 : sourceBean.getPlayerType();
+            } catch (Throwable ignored) {
+            }
+            if (def <= 0) def = Hawk.get(HawkConfig.PLAY_TYPE, 2);
+            if (def == 0) def = 2;
+            mVodPlayerCfg.put("pl", def);
+            if (mVodInfo != null) {
+                mVodInfo.playerCfg = mVodPlayerCfg.toString();
+            }
+            autoSwitchedPlayerType = -1;
+            hasAutoSwitchedPlayer = false;
+            LOG.i("echo-reset player engine on line switch -> pl=" + def
+                    + " src=" + (sourceKey == null ? "" : sourceKey));
+        } catch (Throwable ignored) {
+        }
+    }
+
     boolean autoRetry() {
         long currentTime = System.currentTimeMillis();
         if (currentTime - lastRetryTime > 60_000){
@@ -2555,6 +2592,8 @@ public class PlayFragment extends BaseLazyFragment {
             triedLineFlags.clear();
             return false;
         }
+        // r226：换线/换源后把引擎重置为该源默认（上一层已 restore 自动切换，这里以"源默认"为最终值）
+        resetPlayerEngineForNewSource();
         // 将当前线路标记为已尝试
         String currentFlag = mVodInfo.playFlag;
         int currentIndex = Math.max(mVodInfo.playIndex, 0);
