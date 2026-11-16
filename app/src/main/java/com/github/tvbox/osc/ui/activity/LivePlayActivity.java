@@ -2050,9 +2050,12 @@ public class LivePlayActivity extends BaseActivity {
         //
         //   只在真的降级过时才恢复：没降级过就完全不动，
         //   避免每次换台都重建播放器、丢掉「同类型播放器直接复用」的优化。
-        if (livePlayerFailoverStep > 0) {
-            livePlayerManager.getDefaultLiveChannelPlayer(mVideoView);
-        }
+        // ★ r226-A（用户 2026-11-16 拍板）：换台/换源**一律**回 EXO。
+        //   旧实现是 `if (livePlayerFailoverStep > 0) getDefaultLiveChannelPlayer(...)` ——
+        //   ①只有"自动降级过"才恢复；②"默认"本身被手动面板写成了 IJK，恢复也还是 IJK。
+        //   上面那段历史结论仍成立（自动降级不该污染后续频道），现在统一由 resetToExo 兜底：
+        //   无论当前是降级来的还是手动选的，换台/换源都回到 EXO；手动选择只在当台有效。
+        livePlayerManager.resetToExo(mVideoView);
         // 换台 = 新频道的全新起播：自动换播放器的预算重新给足
         livePlayerFailoverStep = 0;
         if (!changeSource) {
@@ -2619,7 +2622,9 @@ public class LivePlayActivity extends BaseActivity {
                         boolean isRealError = playState == VideoView.STATE_ERROR;
                         boolean exoNow = true;
                         try {
-                            exoNow = livePlayerManager == null || livePlayerManager.getLivePlayerType() == 2;
+                            // 注意：必须用 isExoPlayer()（按 pl 判），不能用 getLivePlayerType()==2
+                            //   —— 后者返回的是面板下标，默认 EXO 时是 0。
+                            exoNow = livePlayerManager == null || livePlayerManager.isExoPlayer();
                         } catch (Throwable ignored) {
                         }
                         boolean classKnown = isRealError && exoNow

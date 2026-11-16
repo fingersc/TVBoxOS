@@ -81,6 +81,21 @@ public class LivePlayerManager {
         LOG.live("livePlayerDefaultReset -> pl=2 (exo)");
     }
 
+    /**
+     * r226-fix2：当前**实际**使用的是不是 EXO（{@code pl == 2}）。
+     *
+     * <p><b>别和 {@link #getLivePlayerType()} 混用</b>：那个返回的是设置面板下标
+     * （0=EXO / 1=IJK硬解 / 2=IJK软解），而 {@code pl} 的取值是 1=IJK / 2=EXO。
+     * 用 {@code getLivePlayerType()==2} 去判"是不是 EXO"会把默认 EXO 判成 false。</p>
+     */
+    public boolean isExoPlayer() {
+        try {
+            return currentPlayerConfig == null || currentPlayerConfig.optInt("pl", 2) == 2;
+        } catch (Throwable t) {
+            return true;
+        }
+    }
+
     public void getDefaultLiveChannelPlayer(VideoView videoView) {
         PlayerHelper.updateCfg(videoView, defaultPlayerConfig);
         try {
@@ -89,6 +104,35 @@ public class LivePlayerManager {
             e.printStackTrace();
         }
         rememberFailoverBase();
+    }
+
+    /**
+     * r226-A（用户 2026-11-16 拍板「换台/换源一律回 EXO」）：把引擎无条件重置为 EXO。
+     *
+     * <p>旧实现只有 {@code livePlayerFailoverStep > 0}（自动降级过）时才恢复"默认"，
+     * 而"默认"本身会被手动面板选择写进 {@code LIVE_PLAY_TYPE} ⇒ 手动选过 IJK 之后，
+     * 换台/换源一直是 IJK、回不到 EXO。现在：
+     * <ul>
+     *   <li>换台/换源 <b>一律</b>回 EXO；</li>
+     *   <li>顺手把 {@code ijk} 解码方式也回落到全局偏好，避免"手动软解"泄漏到下一个频道；</li>
+     *   <li>手动选择的引擎只在当前频道内有效（见 {@link #changeLivePlayerType}）。</li>
+     * </ul>
+     */
+    public void resetToExo(VideoView videoView) {
+        try {
+            JSONObject cfg = currentPlayerConfig != null
+                    ? currentPlayerConfig
+                    : new JSONObject(defaultPlayerConfig.toString());
+            cfg.put("pl", 2);
+            cfg.put("ijk", Hawk.get(HawkConfig.IJK_CODEC, IJK_HARD));
+            PlayerHelper.updateCfg(videoView, cfg);
+            currentPlayerConfig = cfg;
+            defaultPlayerConfig.put("pl", 2);
+            failoverBaseIndex = ladderIndexOf(2, cfg.optString("ijk", IJK_HARD));
+            LOG.live("livePlayerResetToExo pl=2 ijk=" + cfg.optString("ijk", IJK_HARD));
+        } catch (Throwable t) {
+            LOG.live("livePlayerResetToExo error: " + t.getMessage());
+        }
     }
 
     /**
@@ -157,7 +201,9 @@ public class LivePlayerManager {
         try {
             int pl = playerConfig.getInt("pl");
             defaultPlayerConfig.put("pl", pl);
-            Hawk.put(HawkConfig.LIVE_PLAY_TYPE, pl);
+            // ★ r226-A：不再把手动选择写进全局 LIVE_PLAY_TYPE ——
+            //   它会让"默认"变成 IJK，从而换台/换源都回不到 EXO。
+            //   手动选择只在当前频道内有效（换台时 resetToExo 会顶回 EXO）。
             // 只有真的在 IJK 上时才把解码方式落到全局设置，避免无关的软解污染
             if (pl == 1) {
                 String ijk = playerConfig.optString("ijk", IJK_HARD);

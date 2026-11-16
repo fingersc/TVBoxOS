@@ -1745,9 +1745,28 @@ public class PlayFragment extends BaseLazyFragment {
         sourceKey = bundle.getString("sourceKey");
         sourceBean = ApiConfig.get().getSource(sourceKey);
         ApiConfig.get().setCurrentPlaySourceKey(sourceKey);
+        // ★ r226-P3：换线路 / 换源 ⇒ 播放器引擎回到「源默认」。
+        //   setData 是**所有**起播入口的唯一汇聚点（首次 / 换集 / 详情页手动切线路 / 换源 / 预览全屏），
+        //   而 PlayFragment 实例在详情页内是复用的（ensurePlayFragment 只创建一次），
+        //   所以用「sourceKey|playFlag」作身份：身份变了就是换线路或换源。
+        //   同一线路内换集（playFlag 不变）不动引擎 —— 避免每集都把用户手选的软解顶掉。
+        String nowEngineKey = engineKey();
+        boolean lineOrSourceChanged = lastEngineKey != null && !nowEngineKey.equals(lastEngineKey);
         initPlayerCfg();
+        if (lineOrSourceChanged) {
+            resetPlayerEngineForNewSource();
+            LOG.i("echo-reset player engine on lineOrSource change: " + lastEngineKey + " -> " + nowEngineKey);
+        }
+        lastEngineKey = nowEngineKey;
         triedLineFlags.clear();
         play(false);
+    }
+
+    /** r226-P3：当前「流身份」= 源 + 线路。用于判断本次 setData 是否属于换线路/换源。 */
+    private String engineKey() {
+        String sk = sourceKey == null ? "" : sourceKey;
+        String fl = (mVodInfo == null || mVodInfo.playFlag == null) ? "" : mVodInfo.playFlag;
+        return sk + "|" + fl;
     }
 
     private void initData() {
@@ -2323,6 +2342,8 @@ public class PlayFragment extends BaseLazyFragment {
     private boolean allowSwitchPlayer = true;
     private boolean hasAutoSwitchedPlayer = false;
     private int autoSwitchedPlayerType = -1;
+    /** r226-P3：上一次起播的「源|线路」身份；用于在换线路/换源时把引擎重置为源默认。 */
+    private String lastEngineKey;
     private boolean allowAutoSwitchLine = true;
     private boolean playbackStarted = false;
     /**
