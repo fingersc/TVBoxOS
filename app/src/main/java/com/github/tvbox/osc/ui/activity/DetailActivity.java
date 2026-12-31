@@ -1643,6 +1643,49 @@ public class DetailActivity extends BaseActivity {
                         if (vodInfo.playFlag == null || !vodInfo.seriesMap.containsKey(vodInfo.playFlag))
                             vodInfo.playFlag = (String) vodInfo.seriesMap.keySet().toArray()[0];
 
+                        // ★ r231：切源链（fallbackResult=true）有「切源前实际在播」的 live 锚时，
+                        //   以 live 锚作为期望集名/落点基准，不让同名记录的 playNote 顶掉它。
+                        //   1411 日志 13:30:32《萌鸡小队》：自动兜底切源时，同名记录
+                        //   d09daf…/112435 的 getLatest 返回旧的第34集进度行（72712ms）⇒ 候选
+                        //   guangsu/174712 的 expected/落点都变成 34（第34集），于是从正在播的
+                        //   第2集（236227ms，13:30:31.862 刚读过）直接跳到第34集。
+                        //   这里在 remap/restore 之前就把 playNote 改成 live 锚，落点会重新按它定位。
+                        String liveAnchorName =
+                                (detailFallbackEpisode != null && !TextUtils.isEmpty(detailFallbackEpisode.name))
+                                        ? detailFallbackEpisode.name
+                                        : (fallbackFromValid ? fallbackFromName : "");
+                        boolean liveAnchorOverride = false;
+                        if (fallbackResult && !TextUtils.isEmpty(liveAnchorName)
+                                && sameNameRestored
+                                && !TextUtils.equals(vodInfo.playNote, liveAnchorName)) {
+                            LOG.sw("[FB] fbExpected liveAnchor keep="
+                                    + (vodInfo.playNote == null ? "" : vodInfo.playNote)
+                                    + " -> anchor=" + liveAnchorName
+                                    + " source=" + sourceKey + " id=" + vodId);
+                            vodInfo.playNote = liveAnchorName;
+                            liveAnchorOverride = true;
+                            // ★ r231：迁移侧的 oldRecord 也要改成 live 锚的坐标（在旧源记录里按集名找到
+                            //   正在播的那一行），否则 oldTime 会取到旧集（如第34集那行的 72712ms）
+                            //   并把它写到正确的新集上（第2集进度 236227ms 反被覆盖）。
+                            if (vodInfoRecord != null && vodInfoRecord.seriesMap != null) {
+                                for (Map.Entry<String, List<VodInfo.VodSeries>> en
+                                        : vodInfoRecord.seriesMap.entrySet()) {
+                                    List<VodInfo.VodSeries> recList = en.getValue();
+                                    if (recList == null || recList.isEmpty()) {
+                                        continue;
+                                    }
+                                    int oldLiveIdx = EpisodeNameMatcher.findIndex(
+                                            liveAnchorName, seriesNames(recList));
+                                    if (oldLiveIdx >= 0) {
+                                        vodInfoRecord.playFlag = en.getKey();
+                                        vodInfoRecord.playIndex = oldLiveIdx;
+                                        vodInfoRecord.playNote = liveAnchorName;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+
                         // 跨源换源：不同源的集数列表顺序/集数不一致，用历史记住的集数名重新映射到当前源
                         boolean positionResolvedByContent = (contentRescueIndex >= 0);
                         if (sameNameRestored && !TextUtils.isEmpty(vodInfo.playNote)) {
@@ -1726,6 +1769,11 @@ public class DetailActivity extends BaseActivity {
                         //   会把本来正确的"跨域定位"误判为错位 → 整条时间迁移被跳过 → 用户看到"切对了集但时间归零"。
                         //   改用 EpisodeNameMatcher.positionTrustedAcrossDomain：跨域一律放行，同域才严格比序号。
                         String expectedName = sameNameRestored && vodInfoRecord != null ? vodInfoRecord.playNote : "";
+                        if (liveAnchorOverride) {
+                            // ★ r231：上面已把 vodInfo.playNote 改成 live 锚并据此重定位；
+                            //   期望集名/守卫也要跟着用 live 锚，否则会拿旧记录的 playNote 放行错集。
+                            expectedName = liveAnchorName;
+                        }
                         // ★ r152：历史记录存在但 playNote 为空时，若本次 restore 是「无内容匹配」
                         //   落到 0 号位，仍要退回切源前实际播放快照，让 alignNoEpisode 拒绝该源；
                         //   不能因为同名记录的空字段把期望集名清空，否则 0 号位会被直接迁移。
@@ -4717,6 +4765,32 @@ public class DetailActivity extends BaseActivity {
             }
             if ((last == '前' || last == '后') && "期集话赛".indexOf(prev) >= 0) {
                 return last == '前' ? 4 : 5;
+            }
+        }
+        // ★ r230：括号包住分P 的写法（如「20260320(第2期上)」）—— 上面只看原始串结尾字符
+        //   （结尾是 ')'），认不出括号里的「上」→ 返回 0 → 与 expected=第2期上 判成
+        //   partConflict 误拒（1411 日志 13:27:42 《魔力歌先生》：同集候选被拒、白跳到下一站）。
+        //   这里把括号字符去掉后再做一次同样的尾部方向判定；不改上面任何已命中的形态。
+        if (s.indexOf('(') >= 0 || s.indexOf(')') >= 0 || s.indexOf('（') >= 0 || s.indexOf('）') >= 0
+                || s.indexOf('【') >= 0 || s.indexOf('】') >= 0 || s.indexOf('[') >= 0 || s.indexOf(']') >= 0) {
+            String t = s.replace("(", "").replace(")", "")
+                    .replace("（", "").replace("）", "")
+                    .replace("【", "").replace("】", "")
+                    .replace("[", "").replace("]", "").trim();
+            int tn = t.length();
+            if (tn >= 2) {
+                char last = t.charAt(tn - 1);
+                char prev = t.charAt(tn - 2);
+                String ctx = "期集话赛篇部卷幕版";
+                boolean prevOk = ctx.indexOf(prev) >= 0 || (prev >= '0' && prev <= '9');
+                if (prevOk) {
+                    if (last == '上') return 1;
+                    if (last == '中') return 2;
+                    if (last == '下') return 3;
+                }
+                if ((last == '前' || last == '后') && "期集话赛".indexOf(prev) >= 0) {
+                    return last == '前' ? 4 : 5;
+                }
             }
         }
         int roman = romanPartMarker(s);
