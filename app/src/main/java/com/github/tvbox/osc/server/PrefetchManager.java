@@ -56,10 +56,10 @@ import okhttp3.ResponseBody;
  */
 public final class PrefetchManager {
 
-    /** 单设备同时在飞的切片上限（r234：6→8，给慢源提升后的 5 路预取 + 头片留余量）。 */
-    public static final int MAX_GLOBAL_INFLIGHT = 8;
-    /** 单 host 同时在飞的切片上限（r234：4→6，慢源提升时预取 5 路 + 头片 1）。 */
-    public static final int MAX_PER_HOST = 6;
+    /** 单设备同时在飞的切片上限（r235：8→10，二档 7 路预取 + 头片 + 余量）。 */
+    public static final int MAX_GLOBAL_INFLIGHT = 10;
+    /** 单 host 同时在飞的切片上限（r235：6→8，二档预取 7 路 + 头片 1）。 */
+    public static final int MAX_PER_HOST = 8;
     /** 每个播放会话的切片缓存上限（字节）。 */
     public static final long SESSION_MEMORY_BUDGET = 16L * 1024 * 1024;
     /**
@@ -116,15 +116,35 @@ public final class PrefetchManager {
      *       码率未知时吞吐 &lt; 估算码率×0.8；</li>
      *   <li>serveSegment 等满首字节仍为 0 → 算一次慢信号（对应 302 回源）。</li>
      * </ul>
-     * <p>连续 {@link #SLOW_BOOST_AFTER_SLOW} 个慢信号 → 进入慢源加速：预取并发 3→5，
-     * 首字节等待 1500→3000ms；连续 {@link #SLOW_BOOST_OFF_FAST} 个快分片（或近期错误≥2）→ 解除。
-     * 只影响预取并发与等待，不改内容码率/ABR。</p>
+     * <p><b>r235（依据 2006 晚间高峰日志）</b>：高峰时网络一快一慢交替，r234 的
+     * 「连续 2 个慢 → on / 连续 3 个快 → off」会在 3–5 秒内反复横跳（实测 8 个会话
+     * `slowBoost on` 21 次、`cap 3->5 / 5->3` 各 10 次），收益只吃到一半。故改为
+     * <b>时间窗判定 + 滞回（防抖）+ 二档</b>：</p>
+     * <ul>
+     *   <li>进入一档：最近 {@link #SLOW_BOOST_ENTER_WINDOW_MS} 内慢信号数 ≥ {@link #SLOW_BOOST_ENTER_SLOW}
+     *       （同时保留「连续 2 个慢」的即时进入，起播阶段能尽快提并发）→ 并发 3→5；</li>
+     *   <li>退出：最近 {@link #SLOW_BOOST_EXIT_QUIET_MS} 内没有慢信号 → 回 3；</li>
+     *   <li>二档：一档状态下，最近 {@link #SLOW_BOOST_ENTER_WINDOW_MS} 内慢信号数 ≥
+     *       {@link #SLOW_BOOST_ENTER_SLOW2} → 并发 5→7（+头片 1 = 8 = MAX_PER_HOST）。</li>
+     * </ul>
+     * <p>慢信号 = 单片下载墙钟 &gt; 媒体时长×1.05（码率未知时吞吐 &lt; 估算×0.8），
+     * 或 serveSegment 等满首字节仍为 0（302 回源）。只影响预取并发与首字节等待，
+     * 不改内容码率/ABR。</p>
      */
-    private static final int SLOW_BOOST_AFTER_SLOW = 2;
-    /** ★ r234：连续快分片数 → 解除慢源加速。 */
-    private static final int SLOW_BOOST_OFF_FAST = 3;
-    /** ★ r234：慢源加速时预取并发上限（+头片 1 = 6 = MAX_PER_HOST）。 */
+    /** ★ r235：慢信号时间窗（兼作二档判定窗）。 */
+    private static final long SLOW_BOOST_ENTER_WINDOW_MS = 10_000L;
+    /** ★ r235：一档（cap 5）进入阈值 —— 窗内慢信号数。 */
+    private static final int SLOW_BOOST_ENTER_SLOW = 2;
+    /** ★ r235：二档（cap 7）进入阈值 —— 窗内慢信号数。 */
+    private static final int SLOW_BOOST_ENTER_SLOW2 = 4;
+    /** ★ r235：退出条件 —— 这段时间内没有任何慢信号才回落。 */
+    private static final long SLOW_BOOST_EXIT_QUIET_MS = 12_000L;
+    /** ★ r235：一档预取并发（+头片 1 = 6）。 */
     private static final int SLOW_BOOST_CONCURRENCY = 5;
+    /** ★ r235：二档预取并发（+头片 1 = 8 = MAX_PER_HOST）。 */
+    private static final int SLOW_BOOST_CONCURRENCY_HI = 7;
+    /** ★ r235：一档与二档之间的滞回宽度（防止在 5/7 之间抖动）。 */
+    private static final int SLOW_BOOST_HELDOWN_SLOW = 3;
     /** ★ r234：慢源时首字节等待上限（慢站 TTFB 常 &gt;1.5s，太短会 302 回源丢掉并发）。 */
     private static final long SLOW_FIRST_BYTE_WAIT_MS = 3000;
     /**
@@ -524,13 +544,19 @@ public final class PrefetchManager {
         /** r229：最近一次打出的 cap（只在变化时打 [pref] cap）。 */
         int lastLoggedCap = -1;
         /**
-         * ★ r234：慢源加速状态。
-         * slowSegStreak / fastSegStreak 在 s.lock 内更新（download 成功/失败、serveSegment 首字节超时）；
-         * volatile 只是让 serveSegment 等无锁读（firstByteWaitMs / 日志）能看到最新值。
+         * ★ r234/r235：慢源加速状态。
+         * 时间窗（slowSigMs）+ 滞回：一档 cap 5（>=2 慢信号 / 10s），二档 cap 7（>=4），
+         * 12s 内无慢信号才回落。slowBoost 保留为「一档及以上」的布尔（沿用旧口径/测试兼容）。
          */
         volatile boolean slowBoost = false;
-        volatile int slowSegStreak = 0;
-        volatile int fastSegStreak = 0;
+        /** ★ r235：最近一次慢信号时刻（elapsedRealtime）；-1=还没有。 */
+        volatile long lastSlowSigMs = -1L;
+        /** ★ r235：最近 10s 内慢信号数（由 slowSigMs 时间窗推算）。 */
+        volatile int slowSigCount = 0;
+        /** ★ r235：二档（cap 7）是否生效。 */
+        volatile boolean slowBoostHi = false;
+        /** ★ r235：最近一次慢信号描述（日志用）。 */
+        volatile String lastSlowDesc = "";
 
         long totalBytes = 0;
         double ewmaBpm = 0;          // bytes/ms（单连接）
@@ -765,16 +791,9 @@ public final class PrefetchManager {
             logStatIfDue(s, index);
             markPlayerOwned(s, index);          // r225-B2β：等不到首字节就 302，该片归播放器
             logSeg(s, index, "redir", waited, 0);
-            // ★ r234：等满首字节仍为 0 → 记一次慢信号（连续 2 次进入慢源加速；快分片会清零）
+            // ★ r234/r235：等满首字节仍为 0 → 记一次慢信号（时间窗判定，见 noteSlowSignal）
             synchronized (s.lock) {
-                s.slowSegStreak++;
-                s.fastSegStreak = 0;
-                if (!s.slowBoost && !s.prefetchSuppressed && s.recentErrors() == 0
-                        && s.slowSegStreak >= SLOW_BOOST_AFTER_SLOW) {
-                    s.slowBoost = true;
-                    LOG.i("[pref] slowBoost on sk=" + shortSk(s.sk) + " streak=" + s.slowSegStreak
-                            + " reason=ttfbTimeout wait=" + waitMs + "ms");
-                }
+                noteSlowSignal(s, "ttfbTimeout wait=" + waitMs + "ms");
             }
             return SegResult.redirect(s.segs.get(index - 1).url);
         }
@@ -812,7 +831,7 @@ public final class PrefetchManager {
                 + " bitrate=" + String.format(java.util.Locale.US, "%.2f", s.bitrateMbps)
                 + " cold=" + (s.mediaServed ? 0 : 1)
                 + " sup=" + (s.prefetchSuppressed ? 1 : 0)
-                + " boost=" + (s.slowBoost ? 1 : 0)
+                + " boost=" + (s.slowBoost ? (s.slowBoostHi ? 2 : 1) : 0)
                 + " " + s.stat.summary());
     }
 
@@ -840,9 +859,10 @@ public final class PrefetchManager {
                 + " errs=" + s.recentErrors()
                 + " suspect=" + (s.perIpSuspect ? 1 : 0)
                 + " sup=" + (s.prefetchSuppressed ? 1 : 0)
-                + " boost=" + (s.slowBoost ? 1 : 0)
-                + " slow=" + s.slowSegStreak
-                + " fast=" + s.fastSegStreak
+                + " boost=" + (s.slowBoost ? (s.slowBoostHi ? 2 : 1) : 0)
+                + " sig=" + s.slowSigCount
+                + " sigAgeMs=" + (s.lastSlowSigMs < 0 ? -1
+                        : (SystemClock.elapsedRealtime() - s.lastSlowSigMs))
                 + " req=" + s.stat.req.get()
                 + " hit=" + s.stat.hit.get()
                 + " stream=" + s.stat.stream.get()
@@ -1182,7 +1202,7 @@ public final class PrefetchManager {
                     + " errs=" + s.recentErrors()
                     + " suspect=" + (s.perIpSuspect ? 1 : 0)
                     + " sup=" + (s.prefetchSuppressed ? 1 : 0)
-                    + " boost=" + (s.slowBoost ? 1 : 0)
+                    + " boost=" + (s.slowBoost ? (s.slowBoostHi ? 2 : 1) : 0)
                     + " depth=" + s.depth);
         }
         for (final Integer i : head) {
@@ -1233,8 +1253,10 @@ public final class PrefetchManager {
         //   实测无收益（有/无 B1 的首帧中位数都是 4.2s），也无害（23:35 的 4 次起播后卡顿
         //   全部发生在 cold=0 的窗口，真凶是 B4 的 800ms 回源，已另行回退）。
         //   故回到「一开始就正常预取」，减少一层状态判断。COLD_WINDOW_MS 仅保留给 cold= 日志。
-        // ★ r234：慢源加速时并发 3→5（+头片 1 = MAX_PER_HOST），快分片/错误恢复后回落 3。
-        int base = s.slowBoost ? SLOW_BOOST_CONCURRENCY : PREFETCH_CONCURRENCY;
+        // ★ r234/r235：慢源一档 3→5、二档 5→7（+头片 1 ≤ MAX_PER_HOST=8），
+        //   12s 无慢信号 / 错误恢复后回落 3。
+        int base = s.slowBoostHi ? SLOW_BOOST_CONCURRENCY_HI
+                : (s.slowBoost ? SLOW_BOOST_CONCURRENCY : PREFETCH_CONCURRENCY);
         int cap = Math.min(base, MAX_PER_HOST - 1);
         if (cap < 1) {
             cap = 1;
@@ -1253,14 +1275,79 @@ public final class PrefetchManager {
     }
 
     /**
+     * ★ r235：记录一次慢信号（时间窗用；调用方需持有 s.lock）。
+     */
+    private static void noteSlowSignal(Session s, String desc) {
+        s.lastSlowSigMs = SystemClock.elapsedRealtime();
+        s.slowSigCount = Math.min(9, s.slowSigCount + 1);
+        s.lastSlowDesc = desc;
+    }
+
+    /**
+     * ★ r235：按「时间窗 + 滞回」刷新慢源加速档位（调用方需持有 s.lock）。
+     *
+     * <ul>
+     *   <li>一档（cap 5）：最近 {@link #SLOW_BOOST_ENTER_WINDOW_MS} 内慢信号 ≥
+     *       {@link #SLOW_BOOST_ENTER_SLOW}，或连续 2 个慢信号（起播即慢时尽快提并发）；</li>
+     *   <li>二档（cap 7）：一档已生效且窗内慢信号 ≥ {@link #SLOW_BOOST_ENTER_SLOW2}；
+     *       回落需降到 {@link #SLOW_BOOST_HELDOWN_SLOW} 以下（滞回）；</li>
+     *   <li>退出：距最近一次慢信号超过 {@link #SLOW_BOOST_EXIT_QUIET_MS} → 回 3。</li>
+     * </ul>
+     */
+    private static void refreshSlowBoost(Session s) {
+        long now = SystemClock.elapsedRealtime();
+        if (s.lastSlowSigMs < 0 || now - s.lastSlowSigMs > SLOW_BOOST_ENTER_WINDOW_MS) {
+            s.slowSigCount = 0;
+        }
+        if (s.prefetchSuppressed || s.recentErrors() >= 2) {
+            // 抑制/错误优先：由 prefetchCapNow / prefetchCap 降档接管
+            s.slowBoost = false;
+            s.slowBoostHi = false;
+            return;
+        }
+        boolean quiet = s.lastSlowSigMs < 0 || now - s.lastSlowSigMs > SLOW_BOOST_EXIT_QUIET_MS;
+        if (quiet) {
+            if (s.slowBoost) {
+                s.slowBoost = false;
+                s.slowBoostHi = false;
+                LOG.i("[pref] slowBoost tier=0 sk=" + shortSk(s.sk)
+                        + " reason=quiet " + SLOW_BOOST_EXIT_QUIET_MS + "ms");
+            }
+            return;
+        }
+        int n = s.slowSigCount;
+        boolean enter = s.slowBoost || n >= SLOW_BOOST_ENTER_SLOW;
+        if (!enter) {
+            return;
+        }
+        if (!s.slowBoost) {
+            s.slowBoost = true;
+            s.slowBoostHi = false;
+            LOG.i("[pref] slowBoost tier=1 sk=" + shortSk(s.sk) + " sig=" + n
+                    + " cap=" + SLOW_BOOST_CONCURRENCY + " " + s.lastSlowDesc);
+        }
+        boolean up = !s.slowBoostHi && n >= SLOW_BOOST_ENTER_SLOW2;
+        boolean down = s.slowBoostHi && n < SLOW_BOOST_HELDOWN_SLOW;
+        if (up) {
+            s.slowBoostHi = true;
+            LOG.i("[pref] slowBoost tier=2 sk=" + shortSk(s.sk) + " sig=" + n
+                    + " cap=" + SLOW_BOOST_CONCURRENCY_HI);
+        } else if (down) {
+            s.slowBoostHi = false;
+            LOG.i("[pref] slowBoost tier=1 sk=" + shortSk(s.sk) + " sig=" + n
+                    + " cap=" + SLOW_BOOST_CONCURRENCY + " reason=holddown");
+        }
+    }
+
+    /**
      * ★ r234：慢源自适应首字节等待。
-     * 检测到慢信号（slowBoost 或 slowSegStreak&gt;0）时 1500→{@link #SLOW_FIRST_BYTE_WAIT_MS}：
+     * 检测到慢源（slowBoost，含一/二档）时 1500→{@link #SLOW_FIRST_BYTE_WAIT_MS}：
      * 1549 日志里 7 次 redir 全是 wait=1500–1504ms（命中上限），且慢站（ffzy 线）TTFB 长，
      * 1.5s 一到就 302 回源 → 播放器单连接直连 + r229 取消在飞预取 ⇒ 丢掉唯一的并发。
      * 健康源仍然维持原 1500ms 两档（不改变原有低延迟回退）。
      */
     private static long firstByteWaitMs(Session s, boolean first) {
-        if (s.slowBoost || s.slowSegStreak > 0) {
+        if (s.slowBoost) {
             return SLOW_FIRST_BYTE_WAIT_MS;
         }
         return first ? FIRST_BYTE_WAIT_FIRST_MS : FIRST_BYTE_WAIT_AFTER_MS;
@@ -1428,8 +1515,7 @@ public final class PrefetchManager {
                 store(s, index, data.length, data);
                 s.record(false);
                 // ★ r234：慢分片检测 —— 单片下载墙钟 > 媒体时长×1.05（或码率未知时吞吐 < 估算×0.8）
-                //   连续 SLOW_BOOST_AFTER_SLOW 个 → 进入慢源加速（并发 3→5、首字节等待 1500→3000）；
-                //   连续 SLOW_BOOST_OFF_FAST 个快分片 → 解除。
+                //   r235：改为时间窗 + 滞回 + 二档（见 noteSlowSignal / refreshSlowBoost）
                 boolean slowSeg;
                 if (seg.durationSec > 0) {
                     slowSeg = dt > (long) (seg.durationSec * 1000L * 1.05);
@@ -1438,23 +1524,9 @@ public final class PrefetchManager {
                     slowSeg = s.bitrateMbps > 0 && kbps < s.bitrateMbps * 1000 * 0.8;
                 }
                 if (slowSeg) {
-                    s.slowSegStreak++;
-                    s.fastSegStreak = 0;
-                    if (!s.slowBoost && s.slowSegStreak >= SLOW_BOOST_AFTER_SLOW
-                            && s.recentErrors() == 0) {
-                        s.slowBoost = true;
-                        LOG.i("[pref] slowBoost on sk=" + shortSk(s.sk) + " streak=" + s.slowSegStreak
-                                + " dt=" + dt + "ms dur=" + (long) (seg.durationSec * 1000) + "ms"
-                                + " reason=segSlow cap->" + prefetchCap(s));
-                    }
-                } else {
-                    s.fastSegStreak++;
-                    s.slowSegStreak = 0;
-                    if (s.slowBoost && s.fastSegStreak >= SLOW_BOOST_OFF_FAST) {
-                        s.slowBoost = false;
-                        LOG.i("[pref] slowBoost off sk=" + shortSk(s.sk) + " fast=" + s.fastSegStreak);
-                    }
+                    noteSlowSignal(s, "segSlow dt=" + dt + "ms dur=" + (long) (seg.durationSec * 1000) + "ms");
                 }
+                refreshSlowBoost(s);
                 if (s.window == 2 && s.sampleW2 < 0) {
                     s.sampleW2 = s.ewmaBpm;
                 }
@@ -1496,12 +1568,13 @@ public final class PrefetchManager {
                 }
                 if (!ownedCancel) {
                     s.record(true);
-                    // ★ r234：近期错误 ≥2 → 立即解除慢源加速（错误降档由 prefetchCap 接管，cap→1）
+                    // ★ r234/r235：近期错误 ≥2 → 立即解除慢源加速（错误降档由 prefetchCap 接管，cap→1）
                     if (s.slowBoost && s.recentErrors() >= 2) {
+                        s.lastSlowSigMs = -1L;
+                        s.slowSigCount = 0;
                         s.slowBoost = false;
-                        s.slowSegStreak = 0;
-                        s.fastSegStreak = 0;
-                        LOG.i("[pref] slowBoost off sk=" + shortSk(s.sk)
+                        s.slowBoostHi = false;
+                        LOG.i("[pref] slowBoost tier=0 sk=" + shortSk(s.sk)
                                 + " reason=errs:" + s.recentErrors());
                     }
                 }
