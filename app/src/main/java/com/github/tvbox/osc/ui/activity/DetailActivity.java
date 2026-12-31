@@ -1664,26 +1664,47 @@ public class DetailActivity extends BaseActivity {
                                     + " source=" + sourceKey + " id=" + vodId);
                             vodInfo.playNote = liveAnchorName;
                             liveAnchorOverride = true;
-                            // ★ r231：迁移侧的 oldRecord 也要改成 live 锚的坐标（在旧源记录里按集名找到
-                            //   正在播的那一行），否则 oldTime 会取到旧集（如第34集那行的 72712ms）
-                            //   并把它写到正确的新集上（第2集进度 236227ms 反被覆盖）。
-                            if (vodInfoRecord != null && vodInfoRecord.seriesMap != null) {
-                                for (Map.Entry<String, List<VodInfo.VodSeries>> en
-                                        : vodInfoRecord.seriesMap.entrySet()) {
-                                    List<VodInfo.VodSeries> recList = en.getValue();
-                                    if (recList == null || recList.isEmpty()) {
-                                        continue;
-                                    }
-                                    int oldLiveIdx = EpisodeNameMatcher.findIndex(
-                                            liveAnchorName, seriesNames(recList));
-                                    if (oldLiveIdx >= 0) {
-                                        vodInfoRecord.playFlag = en.getKey();
-                                        vodInfoRecord.playIndex = oldLiveIdx;
-                                        vodInfoRecord.playNote = liveAnchorName;
-                                        break;
-                                    }
-                                }
+                        }
+                        // ★ r232/r233：迁移侧的 oldRecord 也要改成 live 锚的坐标，否则 oldTime 仍取
+                        //   getLatest 的旧集进度并写到正确的新集上。
+                        //   r231 曾想在 vodInfoRecord.seriesMap 里按集名找行 —— 但历史记录的 JSON
+                        //   不保存 seriesMap（RoomDataManger.vodInfoStrategy 排除了 seriesMap/seriesFlags）
+                        //   ⇒ 循环永远找不到，vodInfoRecord 仍停在旧集。
+                        //   1445 日志 14:01:31 实证：集号已对（newEp=第2集/expected=2），
+                        //   但 `migrate … ep=34 -> … ep=第2集 oldTime=80491` 把刚读到的
+                        //   第2集 266838ms 覆盖成旧第34集的 80491ms。
+                        //   ★ r233：不再要求同名记录与在播源同源 —— 不依赖「playNote 与 live 锚不同」
+                        //   才触发：只要 fallbackResult 且 live 快照有效、且名字就是 live 锚，
+                        //   就把 oldRecord 整个指向「当前在播的旧源」（含 sourceKey/id：迁移里的
+                        //   getRecord/trim/搬行/删行都以它为准）。同名记录来自别的源时打
+                        //   liveAnchor oldCoord rehome 日志。
+                        //   口径（用户 2026-12-31）：「以最近一次实际播放的进度为准」—— 当前在播
+                        //   那一集（fallbackFrom*）就是最近一次实际播放；不按行上的 HLC 比较
+                        //   （HLC 会被 migrateByVod 搬行时重新赋新，旧行反而可能“更新”）。
+                        if (vodInfoRecord != null && fallbackResult && fallbackFromValid
+                                && TextUtils.equals(fallbackFromName, liveAnchorName)) {
+                            boolean sameOldSrc = TextUtils.equals(fallbackFromSourceKey, vodInfoRecord.sourceKey)
+                                    && TextUtils.equals(fallbackFromVodId, vodInfoRecord.id);
+                            if (!sameOldSrc) {
+                                LOG.sw("[FB] liveAnchor oldCoord rehome rec="
+                                        + vodInfoRecord.sourceKey + "/" + vodInfoRecord.id
+                                        + " -> live=" + fallbackFromSourceKey + "/" + fallbackFromVodId
+                                        + " ep=" + liveAnchorName);
+                                vodInfoRecord.sourceKey = fallbackFromSourceKey;
+                                vodInfoRecord.id = fallbackFromVodId;
                             }
+                            vodInfoRecord.playFlag = fallbackFromFlag;
+                            vodInfoRecord.playIndex = fallbackFromIndex;
+                            vodInfoRecord.playNote = liveAnchorName;
+                            LOG.sw("[FB] liveAnchor oldCoord flag=" + fallbackFromFlag
+                                    + " index=" + fallbackFromIndex
+                                    + " ep=" + liveAnchorName
+                                    + " rec=" + vodInfoRecord.sourceKey + "/" + vodInfoRecord.id);
+                        } else if (vodInfoRecord != null && fallbackResult) {
+                            LOG.sw("[FB] liveAnchor oldCoordSkip fallbackFrom="
+                                    + fallbackFromSourceKey + "/" + fallbackFromVodId
+                                    + " fbName=" + fallbackFromName
+                                    + " rec=" + vodInfoRecord.sourceKey + "/" + vodInfoRecord.id);
                         }
 
                         // 跨源换源：不同源的集数列表顺序/集数不一致，用历史记住的集数名重新映射到当前源
