@@ -56,10 +56,10 @@ import okhttp3.ResponseBody;
  */
 public final class PrefetchManager {
 
-    /** 单设备同时在飞的切片上限。 */
-    public static final int MAX_GLOBAL_INFLIGHT = 6;
-    /** 单 host 同时在飞的切片上限。 */
-    public static final int MAX_PER_HOST = 4;
+    /** 单设备同时在飞的切片上限（r234：6→8，给慢源提升后的 5 路预取 + 头片留余量）。 */
+    public static final int MAX_GLOBAL_INFLIGHT = 8;
+    /** 单 host 同时在飞的切片上限（r234：4→6，慢源提升时预取 5 路 + 头片 1）。 */
+    public static final int MAX_PER_HOST = 6;
     /** 每个播放会话的切片缓存上限（字节）。 */
     public static final long SESSION_MEMORY_BUDGET = 16L * 1024 * 1024;
     /**
@@ -105,6 +105,28 @@ public final class PrefetchManager {
      * 故两档统一回 1500。
      */
     private static final long FIRST_BYTE_WAIT_AFTER_MS = 1500;
+    /**
+     * ★ r234：慢源自适应（依据 1549 日志：非高峰也有慢站，如 ad1116 的 ffm3u8 线
+     * {@code dlKBps=69 @inflight=3 cap=3 errs=0}，单连接约 23KB/s；内容码率 1306kbps
+     * 需 ~163KB/s，3 路喂不饱，8.6s 卡顿；且 wait=1500ms 边界常被触发 → 302 回源变单连接）。
+     *
+     * <p>信号（连续累计，见到快分片清零）：</p>
+     * <ul>
+     *   <li>单片下载墙钟 &gt; 媒体时长×1.05（{@code dt > seg.durationSec*1000*1.05}），或
+     *       码率未知时吞吐 &lt; 估算码率×0.8；</li>
+     *   <li>serveSegment 等满首字节仍为 0 → 算一次慢信号（对应 302 回源）。</li>
+     * </ul>
+     * <p>连续 {@link #SLOW_BOOST_AFTER_SLOW} 个慢信号 → 进入慢源加速：预取并发 3→5，
+     * 首字节等待 1500→3000ms；连续 {@link #SLOW_BOOST_OFF_FAST} 个快分片（或近期错误≥2）→ 解除。
+     * 只影响预取并发与等待，不改内容码率/ABR。</p>
+     */
+    private static final int SLOW_BOOST_AFTER_SLOW = 2;
+    /** ★ r234：连续快分片数 → 解除慢源加速。 */
+    private static final int SLOW_BOOST_OFF_FAST = 3;
+    /** ★ r234：慢源加速时预取并发上限（+头片 1 = 6 = MAX_PER_HOST）。 */
+    private static final int SLOW_BOOST_CONCURRENCY = 5;
+    /** ★ r234：慢源时首字节等待上限（慢站 TTFB 常 &gt;1.5s，太短会 302 回源丢掉并发）。 */
+    private static final long SLOW_FIRST_BYTE_WAIT_MS = 3000;
     /**
      * r225-B1：冷启动窗口。会话创建后这段时间内不预取，只下播放头点名的那一片——
      * 避免 4 条流（1 播放头 + 3 预取）去抢同一条瓶颈链路、或对 H1 源一次开 4 条连接。
@@ -501,6 +523,14 @@ public final class PrefetchManager {
         long lastRateBytes = 0L;
         /** r229：最近一次打出的 cap（只在变化时打 [pref] cap）。 */
         int lastLoggedCap = -1;
+        /**
+         * ★ r234：慢源加速状态。
+         * slowSegStreak / fastSegStreak 在 s.lock 内更新（download 成功/失败、serveSegment 首字节超时）；
+         * volatile 只是让 serveSegment 等无锁读（firstByteWaitMs / 日志）能看到最新值。
+         */
+        volatile boolean slowBoost = false;
+        volatile int slowSegStreak = 0;
+        volatile int fastSegStreak = 0;
 
         long totalBytes = 0;
         double ewmaBpm = 0;          // bytes/ms（单连接）
@@ -723,8 +753,9 @@ public final class PrefetchManager {
         s.cursor = index;
         schedule(s, index);
         long t0 = System.currentTimeMillis();
-        Seg st = awaitFirstByte(s, index,
-                s.mediaServed ? FIRST_BYTE_WAIT_AFTER_MS : FIRST_BYTE_WAIT_FIRST_MS);
+        // ★ r234：慢源时首字节等待自适应拉长（1500→3000ms），避免 TTFB 超时 302 丢掉并发
+        final long waitMs = firstByteWaitMs(s, !s.mediaServed);
+        Seg st = awaitFirstByte(s, index, waitMs);
         long waited = System.currentTimeMillis() - t0;
         s.stat.addWait(waited);
         g.addWait(waited);
@@ -734,6 +765,17 @@ public final class PrefetchManager {
             logStatIfDue(s, index);
             markPlayerOwned(s, index);          // r225-B2β：等不到首字节就 302，该片归播放器
             logSeg(s, index, "redir", waited, 0);
+            // ★ r234：等满首字节仍为 0 → 记一次慢信号（连续 2 次进入慢源加速；快分片会清零）
+            synchronized (s.lock) {
+                s.slowSegStreak++;
+                s.fastSegStreak = 0;
+                if (!s.slowBoost && !s.prefetchSuppressed && s.recentErrors() == 0
+                        && s.slowSegStreak >= SLOW_BOOST_AFTER_SLOW) {
+                    s.slowBoost = true;
+                    LOG.i("[pref] slowBoost on sk=" + shortSk(s.sk) + " streak=" + s.slowSegStreak
+                            + " reason=ttfbTimeout wait=" + waitMs + "ms");
+                }
+            }
             return SegResult.redirect(s.segs.get(index - 1).url);
         }
         s.stat.stream.incrementAndGet();
@@ -770,6 +812,7 @@ public final class PrefetchManager {
                 + " bitrate=" + String.format(java.util.Locale.US, "%.2f", s.bitrateMbps)
                 + " cold=" + (s.mediaServed ? 0 : 1)
                 + " sup=" + (s.prefetchSuppressed ? 1 : 0)
+                + " boost=" + (s.slowBoost ? 1 : 0)
                 + " " + s.stat.summary());
     }
 
@@ -797,6 +840,9 @@ public final class PrefetchManager {
                 + " errs=" + s.recentErrors()
                 + " suspect=" + (s.perIpSuspect ? 1 : 0)
                 + " sup=" + (s.prefetchSuppressed ? 1 : 0)
+                + " boost=" + (s.slowBoost ? 1 : 0)
+                + " slow=" + s.slowSegStreak
+                + " fast=" + s.fastSegStreak
                 + " req=" + s.stat.req.get()
                 + " hit=" + s.stat.hit.get()
                 + " stream=" + s.stat.stream.get()
@@ -1136,6 +1182,7 @@ public final class PrefetchManager {
                     + " errs=" + s.recentErrors()
                     + " suspect=" + (s.perIpSuspect ? 1 : 0)
                     + " sup=" + (s.prefetchSuppressed ? 1 : 0)
+                    + " boost=" + (s.slowBoost ? 1 : 0)
                     + " depth=" + s.depth);
         }
         for (final Integer i : head) {
@@ -1186,7 +1233,9 @@ public final class PrefetchManager {
         //   实测无收益（有/无 B1 的首帧中位数都是 4.2s），也无害（23:35 的 4 次起播后卡顿
         //   全部发生在 cold=0 的窗口，真凶是 B4 的 800ms 回源，已另行回退）。
         //   故回到「一开始就正常预取」，减少一层状态判断。COLD_WINDOW_MS 仅保留给 cold= 日志。
-        int cap = Math.min(PREFETCH_CONCURRENCY, MAX_PER_HOST - 1);
+        // ★ r234：慢源加速时并发 3→5（+头片 1 = MAX_PER_HOST），快分片/错误恢复后回落 3。
+        int base = s.slowBoost ? SLOW_BOOST_CONCURRENCY : PREFETCH_CONCURRENCY;
+        int cap = Math.min(base, MAX_PER_HOST - 1);
         if (cap < 1) {
             cap = 1;
         }
@@ -1201,6 +1250,20 @@ public final class PrefetchManager {
             cap = Math.min(cap, 2);
         }
         return cap;
+    }
+
+    /**
+     * ★ r234：慢源自适应首字节等待。
+     * 检测到慢信号（slowBoost 或 slowSegStreak&gt;0）时 1500→{@link #SLOW_FIRST_BYTE_WAIT_MS}：
+     * 1549 日志里 7 次 redir 全是 wait=1500–1504ms（命中上限），且慢站（ffzy 线）TTFB 长，
+     * 1.5s 一到就 302 回源 → 播放器单连接直连 + r229 取消在飞预取 ⇒ 丢掉唯一的并发。
+     * 健康源仍然维持原 1500ms 两档（不改变原有低延迟回退）。
+     */
+    private static long firstByteWaitMs(Session s, boolean first) {
+        if (s.slowBoost || s.slowSegStreak > 0) {
+            return SLOW_FIRST_BYTE_WAIT_MS;
+        }
+        return first ? FIRST_BYTE_WAIT_FIRST_MS : FIRST_BYTE_WAIT_AFTER_MS;
     }
 
     /**
@@ -1364,6 +1427,34 @@ public final class PrefetchManager {
                 }
                 store(s, index, data.length, data);
                 s.record(false);
+                // ★ r234：慢分片检测 —— 单片下载墙钟 > 媒体时长×1.05（或码率未知时吞吐 < 估算×0.8）
+                //   连续 SLOW_BOOST_AFTER_SLOW 个 → 进入慢源加速（并发 3→5、首字节等待 1500→3000）；
+                //   连续 SLOW_BOOST_OFF_FAST 个快分片 → 解除。
+                boolean slowSeg;
+                if (seg.durationSec > 0) {
+                    slowSeg = dt > (long) (seg.durationSec * 1000L * 1.05);
+                } else {
+                    double kbps = data.length * 8.0 / dt;
+                    slowSeg = s.bitrateMbps > 0 && kbps < s.bitrateMbps * 1000 * 0.8;
+                }
+                if (slowSeg) {
+                    s.slowSegStreak++;
+                    s.fastSegStreak = 0;
+                    if (!s.slowBoost && s.slowSegStreak >= SLOW_BOOST_AFTER_SLOW
+                            && s.recentErrors() == 0) {
+                        s.slowBoost = true;
+                        LOG.i("[pref] slowBoost on sk=" + shortSk(s.sk) + " streak=" + s.slowSegStreak
+                                + " dt=" + dt + "ms dur=" + (long) (seg.durationSec * 1000) + "ms"
+                                + " reason=segSlow cap->" + prefetchCap(s));
+                    }
+                } else {
+                    s.fastSegStreak++;
+                    s.slowSegStreak = 0;
+                    if (s.slowBoost && s.fastSegStreak >= SLOW_BOOST_OFF_FAST) {
+                        s.slowBoost = false;
+                        LOG.i("[pref] slowBoost off sk=" + shortSk(s.sk) + " fast=" + s.fastSegStreak);
+                    }
+                }
                 if (s.window == 2 && s.sampleW2 < 0) {
                     s.sampleW2 = s.ewmaBpm;
                 }
@@ -1405,6 +1496,14 @@ public final class PrefetchManager {
                 }
                 if (!ownedCancel) {
                     s.record(true);
+                    // ★ r234：近期错误 ≥2 → 立即解除慢源加速（错误降档由 prefetchCap 接管，cap→1）
+                    if (s.slowBoost && s.recentErrors() >= 2) {
+                        s.slowBoost = false;
+                        s.slowSegStreak = 0;
+                        s.fastSegStreak = 0;
+                        LOG.i("[pref] slowBoost off sk=" + shortSk(s.sk)
+                                + " reason=errs:" + s.recentErrors());
+                    }
                 }
                 if (s.prefetchSuppressed && !ownedCancel) {
                     // 试探失败：回到冷却，等下一轮（不解除抑制）
