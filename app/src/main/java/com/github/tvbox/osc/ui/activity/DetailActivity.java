@@ -1401,12 +1401,13 @@ public class DetailActivity extends BaseActivity {
                         pendingSwitchSourceName = fallbackSource == null ? sourceKey : fallbackSource.getName();
                     }
                     showSuccess();
-                    if(!TextUtils.isEmpty(absXml.msg) && !absXml.msg.equals("数据列表")){
-                        resetDetailFallback();
-                        Toast.makeText(DetailActivity.this, absXml.msg, Toast.LENGTH_SHORT).show();
-                        showEmpty();
-                        return;
-                    }
+                    // ★ r227：不能拿 msg 文案判详情失败 —— 采集站成功文案并不统一
+                    //   （"数据列表" / "success" / "ok" …）。1119 日志里 Clun（juliang API）
+                    //   返回 msg="success" 且 videoList 有 1 条，旧实现把 "success" 当失败：
+                    //   resetDetailFallback() → Toast("success") → showEmpty()（页面显示
+                    //   "没找到数据"），整轮切源被作废（11:20:53 星际穿越、11:22:15 伟大的长征）。
+                    //   此处已确认 videoList.size() > 0，内容有效就继续；真失败（空列表）
+                    //   由下面的空详情分支处理。
                     mVideo = absXml.movie.videoList.get(0);
                     mVideo.id = vodId;
                     if (TextUtils.isEmpty(mVideo.name))mVideo.name = vod_name;
@@ -2003,6 +2004,22 @@ public class DetailActivity extends BaseActivity {
                                     + " actual=" + currentEpisode.name
                                     + " -> " + sourceKey + "/" + vodId);
                             migrateProgressByNameOnly(sourceKey, vodId, vodInfo, vodInfoRecord);
+                        }
+                        // ★ r227：切源已确认（同集守卫通过、进度也已迁完）→ 立刻把当前源写进历史
+                        //   并合并上一跳，不再等首帧 / 10s 保护窗超时。
+                        //   旧行为：migrate 已把旧源进度行搬到新源并整体删掉旧行，而新源的历史记录
+                        //   要等 onPlaybackStarted()（优先）或 guard 超时才落库；若用户在这几秒内
+                        //   再次切源，详情页按同名记录只能找到旧源那条（getLatest()=null），
+                        //   playNote 为空 → migrateSkip oldEpNameEmpty → 新源从第 1 集 0:00 起播。
+                        //   （1119 日志 11:20:18→11:20:23 《我不是大师》：7ced/179117 首帧未到，
+                        //    用户 4.4s 后切到 zfe2/51255，vodInfoRecord=api_3/106331 note= 空 → 进度 2508233 丢失。）
+                        //   仅对「切源候选 + 有旧记录/旧播放快照」生效；新片首进仍走“起播成功才落库”。
+                        if (fallbackResult
+                                && (sameNameRestored || fallbackFromValid)
+                                && !TextUtils.isEmpty(sourceKey) && !TextUtils.isEmpty(vodId)) {
+                            LOG.sw("[FB] histWriteEarly src=" + sourceKey + "/" + vodId
+                                    + " from=" + switchFromSourceKey + "/" + switchFromVodId);
+                            insertVod(sourceKey, vodInfo);
                         }
                         
                         int flagScrollTo = 0;
@@ -5613,6 +5630,15 @@ public class DetailActivity extends BaseActivity {
     }
 
     private void loadNextDetailFallbackSource() {
+        // ★ r227：候选详情还在飞 → 什么都不做，等它的回调 / 单候选超时来推进。
+        //   旧实现：攒池收尾 finishPoolFillingAllAsked() 先 stopPoolFilling() 把
+        //   detailFallbackSearching 清成 false，再调本方法；此时 loadingCandidate=true
+        //   跳过候选分支、searching 也是 false ⇒ 落到 finishDetailFallbackWithoutResult()
+        //   把整轮会话复位；在飞回包 20ms 后到达又被 `rendered-not-fallback` 静默丢弃，
+        //   表现是切源点了没反应 / 直接空态（1119 日志 11:19:38 阿甘正传切 Clun 在 175ms 被作废）。
+        if (detailFallbackLoadingCandidate) {
+            return;
+        }
         if (!detailFallbackLoadingCandidate && detailFallbackCacheEntryUsable()) {
             String nextSource = pollNextCycledSource();
             if (!TextUtils.isEmpty(nextSource)) {
