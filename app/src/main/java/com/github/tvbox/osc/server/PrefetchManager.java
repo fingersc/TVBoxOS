@@ -1,5 +1,7 @@
 package com.github.tvbox.osc.server;
 
+import android.os.SystemClock;
+
 import com.github.tvbox.osc.util.HawkConfig;
 import com.github.tvbox.osc.util.LOG;
 import com.github.tvbox.osc.util.M3u8PrefetchPlan;
@@ -10,6 +12,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.URL;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -118,6 +121,37 @@ public final class PrefetchManager {
     private static final int SUPPRESS_REDIR_PCT = 50;
     /** 单个切片下载的墙钟上限（慢速滴流服务器保护）。 */
     private static final long SEG_DOWNLOAD_DEADLINE_MS = 45000;
+
+    /**
+     * ★ r229：错误惩罚时间窗 —— 只统计最近这段时间内的失败。
+     *
+     * <p>旧实现 {@code recentErrors()} 是「最近 10 次」的布尔环：一次失败会一直占着
+     * 名额直到被 10 次完成覆盖；而 {@link #prefetchCap} 在 ≥1 错时把预取并发降到 2、
+     * ≥2 错时降到 1。高峰期错误不断时 cap 会长期停在 1–2（cap=1 从 1 回满要等 10 片
+     * 成功 ≈ 30–50s，期间再错一次又清零重来）→ 表现为「偶尔冲到峰值、之后长时间低速」。
+     * 改为时间窗后：10s 内没有新失败即自动恢复满并发。</p>
+     */
+    private static final long ERROR_WINDOW_MS = 10_000L;
+    /**
+     * ★ r229：per-IP 限速误判的保留时长 —— 到期自动清除并丢弃旧样本后重评。
+     * 旧实现一旦置真本会话永久 ≤2；且用的是不同时段的 W2/W4 样本做对照，
+     * 高峰期网络整体变慢也会被误判成「按 IP 限速」。
+     */
+    private static final long IP_SUSPECT_HOLD_MS = 120_000L;
+    /** ★ r229：预取被抑制（suppress）后的冷却时间；到点放 1 片试探。 */
+    private static final long SUPPRESS_RETRY_MS = 20_000L;
+    /** ★ r229：冷却后连续试探成功的片数 → 解除抑制（旧实现一票永久停预取）。 */
+    private static final int SUPPRESS_RECOVER_OK = 2;
+    /** ★ r229：单片下载总尝试次数（初次 + 2 次重试；旧实现只重试 1 次）。 */
+    private static final int MAX_SEG_ATTEMPTS = 3;
+    /** ★ r229：失败重试前的短退避。 */
+    private static final long RETRY_BACKOFF_MS = 250L;
+    /** ★ r229：窗口内被淘汰 / 最终失败的分片，冷却后可重新排队（旧实现永久 FAILED）。 */
+    private static final long SEG_RETRY_AFTER_MS = 15_000L;
+    /** ★ r229：周期吞吐日志间隔（[pref] rate）。 */
+    private static final long RATE_LOG_MS = 10_000L;
+    /** ★ r229：初始预取深度的保守假设（拿到首片真实字节后由 adapt() 收敛）。 */
+    private static final long INITIAL_SEG_BYTES_ASSUMED = 2L * 1024 * 1024;
 
     private static volatile float playbackSpeed = 1.0f;
 
@@ -392,7 +426,11 @@ public final class PrefetchManager {
          * r225-B2β：这一片已经 302 交给播放器自己去源站取了。
          * 之后不再为它排预取（避免同一条瓶颈链路上下两遍）。
          */
-        boolean playerOwned;
+        volatile boolean playerOwned;   // r229：下载线程也要读（302 后取消在飞下载）
+        /** r229：最终失败的时刻（冷却 SEG_RETRY_AFTER_MS 后允许重排）。 */
+        long failedAt;
+        /** r229：因内存预算被淘汰的时刻（冷却后允许重排，不再永久 FAILED）。 */
+        long evictedAt;
     }
 
     private final class Session {
@@ -446,6 +484,23 @@ public final class PrefetchManager {
         final long createdAt = System.currentTimeMillis();
         /** r225-B3：预取有效性熔断——served% 低 + redir% 高时置真，本会话只保留下发/回源。 */
         volatile boolean prefetchSuppressed = false;
+        /** r229：最近失败时间戳（elapsedRealtime）；只统计 ERROR_WINDOW_MS 内的失败。 */
+        final ArrayDeque<Long> errTimes = new ArrayDeque<>();
+        /** r229：perIpSuspect 置真时刻（到期自动清除重评）。 */
+        long perIpSuspectAt = 0L;
+        /** r229：suppress 冷却截止时刻 / 冷却后试探成功计数。 */
+        long suppressProbeAt = 0L;
+        int suppressProbeOk = 0;
+        /** r229：suppress 评估基线（只看置真/重置之后的增量，恢复后不会被旧数据立刻再压死）。 */
+        long supBaseReq = 0L;
+        long supBaseDl = 0L;
+        long supBaseServed = 0L;
+        long supBaseRedir = 0L;
+        /** r229：[pref] rate 周期吞吐日志。 */
+        long lastRateAt = SystemClock.elapsedRealtime();
+        long lastRateBytes = 0L;
+        /** r229：最近一次打出的 cap（只在变化时打 [pref] cap）。 */
+        int lastLoggedCap = -1;
 
         long totalBytes = 0;
         double ewmaBpm = 0;          // bytes/ms（单连接）
@@ -486,19 +541,25 @@ public final class PrefetchManager {
             return playbackSpeed;
         }
 
-        void record(boolean err) {
+        synchronized void record(boolean err) {
             recent[recentPos % recent.length] = err;
             recentPos++;
+            if (err) {
+                errTimes.addLast(SystemClock.elapsedRealtime());
+            }
+            pruneErrors();
         }
 
-        int recentErrors() {
-            int c = 0;
-            for (boolean b : recent) {
-                if (b) {
-                    c++;
-                }
+        synchronized void pruneErrors() {
+            long cut = SystemClock.elapsedRealtime() - ERROR_WINDOW_MS;
+            while (!errTimes.isEmpty() && errTimes.peekFirst() < cut) {
+                errTimes.pollFirst();
             }
-            return c;
+        }
+
+        synchronized int recentErrors() {
+            pruneErrors();
+            return errTimes.size();
         }
     }
 
@@ -550,7 +611,11 @@ public final class PrefetchManager {
         if (durCount > 0) {
             s.avgSegSec = durSum / durCount;
         }
-        s.depth = PrefetchController.targetDepth(plan.bitrateMbps, s.avgSegSec, 0L, PREFETCH_MEM_BUDGET);
+        // ★ r229：初始深度用保守的 2MB/片估计（旧实现 bitrate 未知时按 2MB、已知时按 bitrate 折算，
+        //   遇到 3–4MB 大分片时会在拿到真实字节前就排下过多预取 → 触发 12MB 预算淘汰）。
+        //   首片下载完 adapt() 会用实测 segBytesMax 重新收敛。
+        s.depth = PrefetchController.targetDepth(plan.bitrateMbps, s.avgSegSec,
+                INITIAL_SEG_BYTES_ASSUMED, PREFETCH_MEM_BUDGET);
         synchronized (sessions) {
             Session old = sessions.remove(sk);
             if (old != null) {
@@ -618,6 +683,7 @@ public final class PrefetchManager {
             return SegResult.redirect(null);
         }
         s.lastAccess = System.currentTimeMillis();
+        maybeLogRate(s);    // r229：每 10s 一行 [pref] rate（吞吐/cap/errs/sup/inflight）
         // r200：服务端口径度量（Exo / IJK 同尺子）
         SegStat g = globalStat(playerTag);
         s.stat.req.incrementAndGet();
@@ -698,11 +764,44 @@ public final class PrefetchManager {
                 + " i=" + index
                 + " win=" + s.window
                 + " depth=" + s.depth
+                + " cap=" + prefetchCapNow(s)
+                + " errs=" + s.recentErrors()
                 + " preKB=" + (prefetchRetained(s) / 1024)
                 + " bitrate=" + String.format(java.util.Locale.US, "%.2f", s.bitrateMbps)
                 + " cold=" + (s.mediaServed ? 0 : 1)
                 + " sup=" + (s.prefetchSuppressed ? 1 : 0)
                 + " " + s.stat.summary());
+    }
+
+    /**
+     * ★ r229：每 {@link #RATE_LOG_MS} 打一行当前吞吐与预取状态（[pref] rate）。
+     *
+     * <p>旧版只有每 20 片一行累计 [pref] stat 与 END 汇总，看不出「什么时候掉速、
+     * 掉速时 cap/suppress/errs 各是多少」。加这条后，一份高峰日志就能直接区分
+     * 「我们自己的预取被降档」与「源站整体限速」。</p>
+     */
+    private synchronized void maybeLogRate(Session s) {
+        long now = SystemClock.elapsedRealtime();
+        if (now - s.lastRateAt < RATE_LOG_MS) {
+            return;
+        }
+        long bytes = s.stat.dlBytes.get();
+        long dt = Math.max(1L, now - s.lastRateAt);
+        long kbPerSec = (bytes - s.lastRateBytes) * 1000L / dt / 1024L;
+        s.lastRateAt = now;
+        s.lastRateBytes = bytes;
+        LOG.i("[pref] rate sk=" + shortSk(s.sk) + " dlKBps=" + kbPerSec
+                + " inflight=" + s.prefetchInflight
+                + " cap=" + prefetchCapNow(s)
+                + " depth=" + s.depth
+                + " errs=" + s.recentErrors()
+                + " suspect=" + (s.perIpSuspect ? 1 : 0)
+                + " sup=" + (s.prefetchSuppressed ? 1 : 0)
+                + " req=" + s.stat.req.get()
+                + " hit=" + s.stat.hit.get()
+                + " stream=" + s.stat.stream.get()
+                + " redir=" + s.stat.redirect.get()
+                + " dlFail=" + s.stat.dlFail.get());
     }
 
     /**
@@ -724,28 +823,40 @@ public final class PrefetchManager {
     }
 
     /**
-     * r225-B3：预取有效性熔断。样本 ≥ {@link #SUPPRESS_MIN_REQ} 且
-     * {@code served% < 20} + {@code redir% > 50} ⇒ 判定"预取在空跑"，本会话停止预取。
-     * 一旦置真不自动恢复（同一会话里源的行为不会突变）；换线/新会话重新评估。
+     * r225-B3 / ★ r229：预取有效性熔断评估。
+     *
+     * <p>样本 ≥ {@link #SUPPRESS_MIN_REQ} 且 {@code served% < 20} + {@code redir% > 50}
+     * ⇒ 判定"预取在空跑"，抑制预取。r229 起：①只看「上次基线之后」的增量，避免恢复后
+     * 被旧的低命中数据立刻再压死；②抑制后不是永久死刑，冷却 {@link #SUPPRESS_RETRY_MS}
+     * 到点由 {@link #prefetchCapNow} 放 1 片试探，连续成功 {@link #SUPPRESS_RECOVER_OK} 片
+     * 即解除（见 download() 成功路径）。</p>
      */
     private void maybeSuppress(Session s) {
-        if (s.prefetchSuppressed) {
-            return;
-        }
-        long r = s.stat.req.get();
-        if (r < SUPPRESS_MIN_REQ) {
-            return;
-        }
+        long req = s.stat.req.get();
         long dl = s.stat.dlBytes.get();
-        if (dl <= 0) {
+        long served = s.stat.servedBytes.get();
+        long redir = s.stat.redirect.get();
+        long reqDelta = req - s.supBaseReq;
+        if (reqDelta < SUPPRESS_MIN_REQ) {
             return;
         }
-        long servedPct = s.stat.servedBytes.get() * 100 / dl;
-        long redirPct = s.stat.redirect.get() * 100 / r;
+        long dlDelta = dl - s.supBaseDl;
+        if (dlDelta <= 0) {
+            return;
+        }
+        long servedPct = (served - s.supBaseServed) * 100 / dlDelta;
+        long redirPct = (redir - s.supBaseRedir) * 100 / Math.max(1, reqDelta);
         if (servedPct < SUPPRESS_SERVED_PCT && redirPct > SUPPRESS_REDIR_PCT) {
-            s.prefetchSuppressed = true;
-            LOG.i("[pref] suppress sk=" + shortSk(s.sk) + " req=" + r
-                    + " served%=" + servedPct + " redir%=" + redirPct);
+            if (!s.prefetchSuppressed) {
+                long now = SystemClock.elapsedRealtime();
+                s.prefetchSuppressed = true;
+                s.suppressProbeAt = now + SUPPRESS_RETRY_MS;
+                s.suppressProbeOk = 0;
+                LOG.i("[pref] suppress on sk=" + shortSk(s.sk)
+                        + " reqDelta=" + reqDelta + " served%=" + servedPct
+                        + " redir%=" + redirPct + " probeIn=" + SUPPRESS_RETRY_MS + "ms");
+            }
+            resetSuppressBaseline(s);
         }
     }
 
@@ -960,23 +1071,38 @@ public final class PrefetchManager {
     private void schedule(Session s, int from) {
         List<Integer> head = new ArrayList<>();
         List<Integer> pre = new ArrayList<>();
+        int capLogged = -1;
+        int capPrev = -1;
         synchronized (s.lock) {
             if (s.closed) {
                 return;
             }
+            long now = SystemClock.elapsedRealtime();
             // ① 播放头要点名的那一片：优先开下
             Seg hs = s.states.get(from);
             if (hs == null) {
                 hs = new Seg();
                 s.states.put(from, hs);
             }
-            if (hs.state == Seg.EMPTY && !hs.queued) {
+            // ★ r229：失败的片冷却后可重试（旧实现 FAILED 永久跳过，播放头到它只能 302 回源）
+            if (hs.state == Seg.FAILED && now - hs.failedAt >= SEG_RETRY_AFTER_MS) {
+                hs.state = Seg.EMPTY;
+                hs.attempts = 0;
+                hs.queued = false;
+            }
+            // ★ r229：playerOwned 的片不再排头片下载（302 已交给播放器，避免重复下载）
+            if (hs.state == Seg.EMPTY && !hs.queued && !hs.playerOwned) {
                 hs.queued = true;
                 head.add(from);
             }
             // ② 深度预取：铺到 from+depth 为止，并发不超过自适应窗口
             int limit = Math.min(s.segs.size(), from + Math.max(1, s.depth));
-            int cap = s.prefetchSuppressed ? 0 : prefetchCap(s);
+            int cap = prefetchCapNow(s);
+            if (cap != s.lastLoggedCap) {
+                capPrev = s.lastLoggedCap;
+                capLogged = cap;
+                s.lastLoggedCap = cap;
+            }
             for (int i = from + 1; i <= limit && s.prefetchInflight < cap; i++) {
                 Seg st = s.states.get(i);
                 if (st == null) {
@@ -987,12 +1113,30 @@ public final class PrefetchManager {
                 if (st.playerOwned) {
                     continue;
                 }
+                // ★ r229：最终失败的片冷却后重新排队（不再永久 FAILED）
+                if (st.state == Seg.FAILED && now - st.failedAt >= SEG_RETRY_AFTER_MS) {
+                    st.state = Seg.EMPTY;
+                    st.attempts = 0;
+                    st.queued = false;
+                }
+                // ★ r229：刚被内存预算淘汰（窗口内）的片有冷却期，避免 淘汰→重排→再淘汰 抖动
+                if (st.state == Seg.EMPTY && st.evictedAt > 0
+                        && now - st.evictedAt < SEG_RETRY_AFTER_MS) {
+                    continue;
+                }
                 if (st.state == Seg.EMPTY && !st.queued) {
                     st.queued = true;
                     pre.add(i);
                     s.prefetchInflight++;
                 }
             }
+        }
+        if (capLogged >= 0) {
+            LOG.i("[pref] cap " + capPrev + "->" + capLogged + " sk=" + shortSk(s.sk)
+                    + " errs=" + s.recentErrors()
+                    + " suspect=" + (s.perIpSuspect ? 1 : 0)
+                    + " sup=" + (s.prefetchSuppressed ? 1 : 0)
+                    + " depth=" + s.depth);
         }
         for (final Integer i : head) {
             submitDownload(s, i, false);
@@ -1059,6 +1203,29 @@ public final class PrefetchManager {
         return cap;
     }
 
+    /**
+     * ★ r229：此刻实际允许的预取并发（含 suppress 冷却 / 试探）。
+     *
+     * <p>旧实现：{@code prefetchSuppressed=true} 后整个会话 {@code cap=0} 永久停止预取
+     * （高峰期前几片等不到首字节被 302 后恰好命中 suppress 条件，之后全由播放器单连接直连
+     * 源站 → 长时间低速 + 卡顿）。现在冷却 {@link #SUPPRESS_RETRY_MS} 后放 1 片试探，
+     * 连续成功 {@link #SUPPRESS_RECOVER_OK} 片即解除抑制；试探失败则回到冷却。</p>
+     */
+    private static int prefetchCapNow(Session s) {
+        if (s.prefetchSuppressed) {
+            return SystemClock.elapsedRealtime() < s.suppressProbeAt ? 0 : 1;
+        }
+        return prefetchCap(s);
+    }
+
+    /** r229：把 suppress 评估基线挪到当前（恢复后不会被旧的低命中数据立刻再压死）。 */
+    private static void resetSuppressBaseline(Session s) {
+        s.supBaseReq = s.stat.req.get();
+        s.supBaseDl = s.stat.dlBytes.get();
+        s.supBaseServed = s.stat.servedBytes.get();
+        s.supBaseRedir = s.stat.redirect.get();
+    }
+
     /** r201：预取任务收尾——释放名额并把深度补回去。 */
     private void onPrefetchDone(Session s) {
         synchronized (s.lock) {
@@ -1109,14 +1276,20 @@ public final class PrefetchManager {
                     st = new Seg();
                     s.states.put(index, st);
                 }
-                if (st.state != Seg.EMPTY || (prefetch && st.playerOwned)) {
-                    skip = true; // 已经有人在下了 / 已经下过 / 已交给播放器自取
+                if (st.state != Seg.EMPTY || st.playerOwned) {
+                    skip = true; // 已经有人在下了 / 已经下过 / 已交给播放器自取（r229：头片也不再重复下）
                 } else {
                     st.state = Seg.LOADING;
+                    st.evictedAt = 0;
                 }
             }
         }
         if (skip) {
+            synchronized (s.lock) {
+                if (st != null) {
+                    st.queued = false;
+                }
+            }
             if (prefetch) {
                 // r201：名额释放（放在锁外，避免在锁内做调度）
                 onPrefetchDone(s);
@@ -1160,6 +1333,19 @@ public final class PrefetchManager {
                 st.data = data;
                 st.size = data.length;
                 st.queued = false; // r201：下载结束，释放排队标记（失败重试需要能再次被调度）
+                st.failedAt = 0;
+                st.evictedAt = 0;
+                // ★ r229：suppress 冷却后试探成功 → 连续 N 片即解除抑制（旧实现一票永久停预取）
+                if (s.prefetchSuppressed) {
+                    s.suppressProbeOk++;
+                    if (s.suppressProbeOk >= SUPPRESS_RECOVER_OK) {
+                        s.prefetchSuppressed = false;
+                        s.suppressProbeOk = 0;
+                        resetSuppressBaseline(s);
+                        LOG.i("[pref] suppress off sk=" + shortSk(s.sk)
+                                + " after=" + SUPPRESS_RECOVER_OK + " probe ok");
+                    }
+                }
                 // r201：实测平均/最大片字节（供 targetDepth 按内存预算算深度）
                 s.segBytesSum += data.length;
                 s.segCount++;
@@ -1188,25 +1374,56 @@ public final class PrefetchManager {
                 s.lock.notifyAll();
             }
         } catch (Throwable e) {
-            s.stat.dlFail.incrementAndGet();
-            globalStat(playerTag).dlFail.incrementAndGet();
+            // ★ r229：302 回源后主动取消本片在飞的预取——不算失败、不计错误窗口、不重试。
+            final boolean ownedCancel = st.playerOwned && e != null && "player owned".equals(e.getMessage());
+            if (!ownedCancel) {
+                s.stat.dlFail.incrementAndGet();
+                globalStat(playerTag).dlFail.incrementAndGet();
+            }
+            boolean retryBackoff = false;
             synchronized (s.lock) {
                 st.attempts++;
                 st.queued = false; // r201：失败也要释放排队标记，否则这一片再也不会被重新调度
-                if (st.attempts < 2 && !s.closed) {
-                    st.state = Seg.EMPTY; // 重试一次
+                if (ownedCancel) {
+                    // 这一片已交给播放器自取：释放增量缓冲，状态回 EMPTY（playerOwned 保持）
+                    st.grow = null;
+                    st.length = 0;
+                    if (st.state != Seg.DONE) {
+                        st.state = Seg.EMPTY;
+                    }
+                } else if (st.attempts < MAX_SEG_ATTEMPTS && !s.closed) {
+                    st.state = Seg.EMPTY; // r229：初次 + 2 次重试（旧实现只重试 1 次）
+                    st.evictedAt = 0;
+                    retryBackoff = true;
                 } else {
                     st.state = Seg.FAILED;
+                    st.failedAt = SystemClock.elapsedRealtime(); // r229：冷却后可重排，不再永久 FAILED
                     if (st.readers == 0) {
                         // r194：失败的片不再需要增量缓冲
                         st.grow = null;
                     }
                 }
-                s.record(true);
+                if (!ownedCancel) {
+                    s.record(true);
+                }
+                if (s.prefetchSuppressed && !ownedCancel) {
+                    // 试探失败：回到冷却，等下一轮（不解除抑制）
+                    s.suppressProbeOk = 0;
+                    s.suppressProbeAt = SystemClock.elapsedRealtime() + SUPPRESS_RETRY_MS;
+                }
                 adapt(s);
                 s.lock.notifyAll();
             }
-            LOG.d("prefetch seg " + index + " fail: " + e.getMessage());
+            if (retryBackoff) {
+                try {
+                    Thread.sleep(RETRY_BACKOFF_MS);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            if (!ownedCancel) {
+                LOG.d("prefetch seg " + index + " fail: " + e.getMessage());
+            }
         } finally {
             if (hostHeld) {
                 hs.release();
@@ -1245,9 +1462,16 @@ public final class PrefetchManager {
             int total = 0;
             long deadline = System.currentTimeMillis() + SEG_DOWNLOAD_DEADLINE_MS;
             int n;
+            // ★ r229：等待响应头期间已被 302 交给播放器 → 直接放弃（避免同片下两遍）
+            if (st.playerOwned) {
+                throw new IOException("player owned");
+            }
             while ((n = in.read(buf)) > 0) {
                 if (s.closed) {
                     throw new IOException("session closed");
+                }
+                if (st.playerOwned) {
+                    throw new IOException("player owned");
                 }
                 synchronized (s.lock) {
                     if (st.grow == null || total + n > st.grow.length) {
@@ -1389,9 +1613,10 @@ public final class PrefetchManager {
      * <p>距离＝{@code |index - cursor|}，播放头前后一视同仁——这样回跳复用与
      * 预取深度是同一把尺子，不需要两套规则。</p>
      *
-     * <p>淘汰后若这一片仍落在「会被重新调度」的区间（{@code cursor < idx <= cursor+depth}），
-     * 就标成 FAILED 保留条目，防止「淘汰 → 重排 → 再淘汰」的抖动；
-     * 区间外的直接回 EMPTY 并移出 states（r194 语义，避免无界增长）。</p>
+     * <p>r229：淘汰后若这一片仍落在「会被重新调度」的区间（{@code cursor < idx <= cursor+depth}），
+     * 保留条目并置 EMPTY + {@code evictedAt}，<b>冷却 SEG_RETRY_AFTER_MS 后可重排</b>
+     * （旧实现标 FAILED 永久不再预取；大码率片触发 12MB 预算淘汰后，那些片到播放头时
+     * 永远只能 302 回源 → 一段好一段差）。区间外的直接移出 states（r194 语义，避免无界增长）。</p>
      *
      * @param aheadOnly true＝只在 {@code idx > cursor} 的预取片里挑（预取预算超了时用，
      *                  避免把播放头之前的回跳复用片也一起清掉）
@@ -1420,6 +1645,11 @@ public final class PrefetchManager {
         boolean inScheduleWindow = worst > s.cursor
                 && worst <= s.cursor + Math.max(1, s.depth);
         s.lru.remove(worst);
+        if (inScheduleWindow) {
+            LOG.i("[pref] evictInWindow idx=" + worst + " cursor=" + s.cursor
+                    + " dist=" + worstDist + " depth=" + s.depth
+                    + " preKB=" + (prefetchRetained(s) / 1024));
+        }
         releaseSeg(s, s.states.get(worst), worst, inScheduleWindow);
         return true;
     }
@@ -1427,11 +1657,9 @@ public final class PrefetchManager {
     /**
      * r201：真正释放一片的字节（r194 的语义，抽成方法便于复用）。
      *
-     * @param failed true＝标成 FAILED 并<b>保留</b>条目——它还在深度窗口里，
-     *               若把条目删掉，下一轮调度会把它当成新片再排一次，
-     *               形成「淘汰 → 重排 → 再淘汰」的抖动；
-     *               保留 FAILED 状态则不再重排，播放头真要这一片时
-     *               走 302 回源（老路），不会卡住。
+     * @param failed true＝<b>保留</b>条目并置 EMPTY + {@code evictedAt}——它还在深度窗口里，
+     *               r229 起冷却 {@link #SEG_RETRY_AFTER_MS} 后可重排（不再永久 FAILED；
+     *               冷却期防止「淘汰 → 重排 → 再淘汰」的抖动）。
      *               false＝回到 EMPTY 并把条目移出 states（r194：条目真正移出，避免 states 无界增长）。
      */
     private void releaseSeg(Session s, Seg st, int idx, boolean failed) {
@@ -1444,7 +1672,8 @@ public final class PrefetchManager {
         st.size = 0;
         st.queued = false;
         if (failed) {
-            st.state = Seg.FAILED;
+            st.state = Seg.EMPTY;   // r229：不再是永久 FAILED，冷却后可重排
+            st.evictedAt = SystemClock.elapsedRealtime();
             return; // 保留条目，只放掉字节
         }
         st.state = Seg.EMPTY;
@@ -1452,9 +1681,26 @@ public final class PrefetchManager {
     }
 
     private void adapt(Session s) {
+        // ★ r229：perIpSuspect 不再一票永久——保留 IP_SUSPECT_HOLD_MS 后清除并丢弃旧样本重评
+        //   （旧实现一旦置真本会话永久 ≤2；且 W2/W4 不是同时段对照，高峰期慢网也会被误判）。
+        long now = SystemClock.elapsedRealtime();
         boolean suspect = s.perIpSuspect;
+        if (suspect && s.perIpSuspectAt > 0 && now - s.perIpSuspectAt >= IP_SUSPECT_HOLD_MS) {
+            suspect = false;
+            s.perIpSuspect = false;
+            s.perIpSuspectAt = 0L;
+            s.sampleW2 = -1;
+            s.sampleW4 = -1;
+            LOG.i("[pref] ipSuspect clear sk=" + shortSk(s.sk) + " hold=" + IP_SUSPECT_HOLD_MS + "ms");
+        }
         if (s.sampleW2 > 0 && s.sampleW4 > 0 && s.sampleW4 < 0.575 * s.sampleW2) {
+            if (!s.perIpSuspect) {
+                LOG.i("[pref] ipSuspect set sk=" + shortSk(s.sk)
+                        + " w2=" + String.format(java.util.Locale.US, "%.0f", s.sampleW2)
+                        + " w4=" + String.format(java.util.Locale.US, "%.0f", s.sampleW4));
+            }
             suspect = true;
+            s.perIpSuspectAt = now;
         }
         s.perIpSuspect = suspect;
         int target = PrefetchController.targetWindow(s.bitrateMbps, s.speed(), s.ewmaBpm,
