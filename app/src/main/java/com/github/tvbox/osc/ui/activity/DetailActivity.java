@@ -1784,8 +1784,14 @@ public class DetailActivity extends BaseActivity {
                         // ★ r119 方案B：电影单片/多版本（集数≤4 且 名字含画质/语言/版本格式词）不走非正片守卫。
                         //   否则对 "HD中字" 类：isNonMainEntryName=true → findIndexForNonMain 恒 -1 → alignNoEpisode 拦死整类电影
                         //   （实测《呼啸山庄》id=11807 expected=HD中字 actual=HD中字 仍被判"该源没有该集"，全程 firstFrame=0）。
+                        // ★ r228：单片电影的通用占位集名「播放 / 在线播放」也算电影主片标签
+                        //   （1218 日志 Clun 的《楚门的世界》《敦煌英雄》单条集名=播放）。
+                        int movieEpisodeCount = countSeriesEpisodes(vodInfo);
                         boolean expectedIsMovie = EpisodeNameMatcher.isMovieMain(
-                                expectedName, countSeriesEpisodes(vodInfo));
+                                expectedName, movieEpisodeCount)
+                                || (EpisodeNameMatcher.isGenericPlayLabel(expectedName)
+                                    && movieEpisodeCount > 0
+                                    && movieEpisodeCount <= EpisodeNameMatcher.MOVIE_LINE_MAX_EPISODES);
                         // ★ r157：先判「电影单片同集」再走分支。
                         //   原因：纯片名（如「九门」）在 isMainFeatureEntry 里是 false，
                         //   isNonMainEntryName(expectedName)=true，而 isMovieMain 又因
@@ -1834,7 +1840,9 @@ public class DetailActivity extends BaseActivity {
                                 //   必然返回 false，整类电影（如《星际穿越》expected=HD中字 actual=HD中字）
                                 //   会被 alignNoEpisode 逐个拒光，卡在「获取中」。身份比对只在标签不同时使用。
                                 boolean movieLabelMatched = TextUtils.equals(expectedName, currentEpisode.name)
-                                        || (expectedIsMovie && EpisodeNameMatcher.isMovieFormatName(currentEpisode.name));
+                                        || (expectedIsMovie
+                                            && (EpisodeNameMatcher.isMovieFormatName(currentEpisode.name)
+                                                || EpisodeNameMatcher.isGenericPlayLabel(currentEpisode.name)));
                                 if (movieLabelMatched) {
                                     // 标签一致只免掉「身份不足就不切」这一条；已知的硬冲突（年份不同/导演交叉不上，
                                     //   即同名翻拍片）仍然拒绝——否则《倩女幽魂》1987 与 2011 会被当成同一部。
@@ -3594,7 +3602,8 @@ public class DetailActivity extends BaseActivity {
             return false;
         }
         if (!EpisodeNameMatcher.isMovieFormatName(currentName)
-                && !EpisodeNameMatcher.isTitleOnlyName(currentName)) {
+                && !EpisodeNameMatcher.isTitleOnlyName(currentName)
+                && !EpisodeNameMatcher.isGenericPlayLabel(currentName)) {
             return false;
         }
         int count = countSeriesEpisodes(vodInfo);
@@ -3608,7 +3617,8 @@ public class DetailActivity extends BaseActivity {
             return false;
         }
         return EpisodeNameMatcher.isMovieFormatName(expectedName)
-                || EpisodeNameMatcher.isTitleOnlyName(expectedName);
+                || EpisodeNameMatcher.isTitleOnlyName(expectedName)
+                || EpisodeNameMatcher.isGenericPlayLabel(expectedName);
     }
 
     /** 目标线路每条是否都是「电影单片形态」：画质/语言/版本标签，或纯片名（九门）。 */
@@ -3618,7 +3628,8 @@ public class DetailActivity extends BaseActivity {
         }
         for (VodInfo.VodSeries s : list) {
             if (s == null || (!EpisodeNameMatcher.isMovieFormatName(s.name)
-                    && !EpisodeNameMatcher.isTitleOnlyName(s.name))) {
+                    && !EpisodeNameMatcher.isTitleOnlyName(s.name)
+                    && !EpisodeNameMatcher.isGenericPlayLabel(s.name))) {
                 return false;
             }
         }

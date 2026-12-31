@@ -1180,6 +1180,43 @@ public final class EpisodeNameMatcher {
         return MOVIE_FORMAT_TOKEN.matcher(s).find();
     }
 
+    /**
+     * ★ r228：单片电影的「通用播放占位集名」。
+     *
+     * <p>部分采集源（如 Clun/juliang API）的电影详情只有一条、而且集名不写画质/版本，
+     * 固定写成「播放」。1218 日志里《楚门的世界》（expected=正片、actual=播放）与
+     * 《敦煌英雄》（expected=HD、actual=播放）都因此被单片同集守卫判成
+     * {@code alignNoEpisode}，白跳一个候选站（多花 0.3–1.4s）才落到下一个源。</p>
+     *
+     * <p>这类名字本身不带任何画质/语言/版本语义（与「正片 / HD / HD中字」等价），
+     * 因此只把它当作「主片标签」的占位写法；<b>不</b>放进
+     * {@link #isMovieFormatName}（后者还被匹配打分等链路使用，影响面大）。
+     * 判定只接受白名单里的固定写法（去空白、去尾部标点后整串相等），不做模糊包含，
+     * 避免把「播放预告 / 播放花絮」误认成正片。</p>
+     */
+    public static boolean isGenericPlayLabel(String name) {
+        if (TextUtils.isEmpty(name)) {
+            return false;
+        }
+        String s = name.replaceAll("[\\s\\u3000]+", "");
+        s = s.replaceAll("[：:!！。.、,，]+$", "");
+        switch (s) {
+            case "播放":
+            case "在线播放":
+            case "立即播放":
+            case "点击播放":
+            case "开始播放":
+            case "播放地址":
+            case "播放视频":
+            case "在线观看":
+            case "立即观看":
+            case "观看":
+                return true;
+            default:
+                return false;
+        }
+    }
+
     /** ★ r119 方案B：电影线路最大集数阈值（≤ 此值才可能是"单片电影/电影多版本"）。 */
     public static final int MOVIE_LINE_MAX_EPISODES = 4;
 
