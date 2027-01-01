@@ -186,6 +186,15 @@ public final class PrefetchManager {
      */
     private static final long ERROR_WINDOW_MS = 10_000L;
     /**
+     * ★ r237：成功分片对错误窗口的加速衰减 —— 每成功 N 片把窗口里最老的一个失败作废。
+     *
+     * <p>2359 日志：`prefetchCap` 的 `errs>=2 → cap 1`、`>=1 → cap 2` 是「一次连接失败
+     * （`failed to connect tsb3.bdzybf22.com` / `SSL handshake timed out` / `read deadline`）
+     * 就把 7 路砍到 2 路」——真机 00:02:15 砍、00:02:27 才回 7。源站在抖动但后续分片仍成功时，
+     * 旧实现要等满 10s 时间窗才恢复。改为：成功 2 片 = 抵消 1 个历史失败（时间窗仍是硬上限）。</p>
+     */
+    private static final int ERROR_DECAY_OK_PER_FAIL = 2;
+    /**
      * ★ r229：per-IP 限速误判的保留时长 —— 到期自动清除并丢弃旧样本后重评。
      * 旧实现一旦置真本会话永久 ≤2；且用的是不同时段的 W2/W4 样本做对照，
      * 高峰期网络整体变慢也会被误判成「按 IP 限速」。
@@ -539,6 +548,8 @@ public final class PrefetchManager {
         volatile boolean prefetchSuppressed = false;
         /** r229：最近失败时间戳（elapsedRealtime）；只统计 ERROR_WINDOW_MS 内的失败。 */
         final ArrayDeque<Long> errTimes = new ArrayDeque<>();
+        /** ★ r237：自上次作废失败以来的成功片数（用于加速衰减，见 ERROR_DECAY_OK_PER_FAIL）。 */
+        int okSinceErrDecay = 0;
         /** r229/r236：perIpSuspect 置真时刻（到期自动清除重评）。 */
         long perIpSuspectAt = 0L;
         /**
@@ -628,6 +639,14 @@ public final class PrefetchManager {
             recentPos++;
             if (err) {
                 errTimes.addLast(SystemClock.elapsedRealtime());
+            } else if (!errTimes.isEmpty()) {
+                // ★ r237：源站抖动后若连续成功，就把窗口里最老的失败作废（避免单次连接失败
+                //   把并发压满 10s）；时间窗仍是硬上限（pruneErrors）。
+                okSinceErrDecay++;
+                if (okSinceErrDecay >= ERROR_DECAY_OK_PER_FAIL) {
+                    okSinceErrDecay = 0;
+                    errTimes.pollFirst();
+                }
             }
             pruneErrors();
         }
@@ -1287,12 +1306,17 @@ public final class PrefetchManager {
         if (cap < 1) {
             cap = 1;
         }
-        // 源站不稳时收敛并发，避免「一片失败带崩一片」
+        // 源站不稳时收敛并发，避免「一片失败带崩一片」。
+        // ★ r237：从「一刀切砍到 1/2」改为「每次失败只降一档」：
+        //   2359 日志里一次 `failed to connect` / `SSL handshake timed out` / `read deadline`
+        //   就把 7 路砍到 2 路，整段峰值后掉速；实际上同片重试（MAX_SEG_ATTEMPTS=3）后多数能成功。
+        //   现在 errs=1 → 7→5、errs>=2 → 7→3（一档 cap 5 时是 5→3 / 5→2；基线 3 → 2 / 1）。
+        //   错误窗口本身在 r229 是 10s，并在 r237 加了「成功 2 片抵消 1 个失败」的加速衰减。
         int errs = s.recentErrors();
         if (errs >= 2) {
-            cap = 1;
+            cap = Math.min(cap, Math.max(1, (cap * 2) / 3));
         } else if (errs >= 1) {
-            cap = Math.min(cap, 2);
+            cap = Math.min(cap, Math.max(2, cap - 2));
         }
         if (s.perIpSuspect) {
             cap = Math.min(cap, 2);
