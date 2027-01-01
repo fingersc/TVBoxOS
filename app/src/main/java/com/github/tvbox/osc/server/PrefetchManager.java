@@ -145,6 +145,17 @@ public final class PrefetchManager {
     private static final int SLOW_BOOST_CONCURRENCY_HI = 7;
     /** ★ r235：一档与二档之间的滞回宽度（防止在 5/7 之间抖动）。 */
     private static final int SLOW_BOOST_HELDOWN_SLOW = 3;
+    /**
+     * ★ r236：perIpSuspect 同段对照参数。
+     * 旧判定（sampleW4 < sampleW2 × 0.575，sampleW2 是 window==2 首样本、sampleW4 是后期 EWMA）
+     * 用的是两个不同时段的样本 → 高峰前快后慢就误报，252 并发压到 2 且保留 120s。
+     * 新判定：在最近 {@link #IP_RING_SIZE} 片的同一窗口里比较「相邻两段」
+     * （近 2 片均值 vs 前 2 片均值），须连续 {@link #IP_SUSPECT_STREAK} 次低于
+     * {@link #IP_SUSPECT_RATIO} 才置真；保留 {@link #IP_SUSPECT_HOLD_MS}（已改为 60s）自愈。
+     */
+    private static final int IP_RING_SIZE = 8;
+    private static final double IP_SUSPECT_RATIO = 0.575;
+    private static final int IP_SUSPECT_STREAK = 2;
     /** ★ r234：慢源时首字节等待上限（慢站 TTFB 常 &gt;1.5s，太短会 302 回源丢掉并发）。 */
     private static final long SLOW_FIRST_BYTE_WAIT_MS = 3000;
     /**
@@ -179,7 +190,7 @@ public final class PrefetchManager {
      * 旧实现一旦置真本会话永久 ≤2；且用的是不同时段的 W2/W4 样本做对照，
      * 高峰期网络整体变慢也会被误判成「按 IP 限速」。
      */
-    private static final long IP_SUSPECT_HOLD_MS = 120_000L;
+    private static final long IP_SUSPECT_HOLD_MS = 60_000L;
     /** ★ r229：预取被抑制（suppress）后的冷却时间；到点放 1 片试探。 */
     private static final long SUPPRESS_RETRY_MS = 20_000L;
     /** ★ r229：冷却后连续试探成功的片数 → 解除抑制（旧实现一票永久停预取）。 */
@@ -528,8 +539,23 @@ public final class PrefetchManager {
         volatile boolean prefetchSuppressed = false;
         /** r229：最近失败时间戳（elapsedRealtime）；只统计 ERROR_WINDOW_MS 内的失败。 */
         final ArrayDeque<Long> errTimes = new ArrayDeque<>();
-        /** r229：perIpSuspect 置真时刻（到期自动清除重评）。 */
+        /** r229/r236：perIpSuspect 置真时刻（到期自动清除重评）。 */
         long perIpSuspectAt = 0L;
+        /**
+         * ★ r236：perIpSuspect 的「同段」对照样本（替代旧 sampleW2 早期 / sampleW4 晚期比较）。
+         * 每次分片成功把「本片吞吐」存进 8 槽环；环满后用「最新 2 片均值 vs 更早 2 片均值」，
+         * 两者相邻且同属最近 8 片（同一时段），比值 < 0.575 且连续 2 次才判 suspect
+         * （避免高峰一快一慢的单片抖动误报）。
+         * 2315 日志：`ipSuspect set w2=100 w4=54`、`w2=659 w4=117` —— 旧判据是拿早期 W2 首样本
+         * 与后期 W4 EWMA 比，非同段，高峰前快后慢就误报 → cap 7→2 且保留 120s。
+         */
+        final double[] r236RateRing = new double[8];
+        int r236RingPos = 0;
+        int r236RingCount = 0;
+        int r236LowStreak = 0;
+        /** ★ r236：最近一次 suspect 判定用的「近期/前期」均值（日志与单测用）。 */
+        double r236RecentBpm = 0;
+        double r236PrevBpm = 0;
         /** r229：suppress 冷却截止时刻 / 冷却后试探成功计数。 */
         long suppressProbeAt = 0L;
         int suppressProbeOk = 0;
@@ -1527,12 +1553,8 @@ public final class PrefetchManager {
                     noteSlowSignal(s, "segSlow dt=" + dt + "ms dur=" + (long) (seg.durationSec * 1000) + "ms");
                 }
                 refreshSlowBoost(s);
-                if (s.window == 2 && s.sampleW2 < 0) {
-                    s.sampleW2 = s.ewmaBpm;
-                }
-                if (s.window >= 4) {
-                    s.sampleW4 = s.sampleW4 <= 0 ? s.ewmaBpm : (s.sampleW4 * 0.7 + s.ewmaBpm * 0.3);
-                }
+                // ★ r236：同段速率环（替代旧 sampleW2/W4 非同段比较）；见 evaluateIpSuspect
+                notePerConnRate(s, data.length / (double) dt);
                 adapt(s);
                 s.lock.notifyAll();
             }
@@ -1852,29 +1874,77 @@ public final class PrefetchManager {
         s.states.remove(idx); // r194：条目真正移出，避免 states 无界增长
     }
 
-    private void adapt(Session s) {
-        // ★ r229：perIpSuspect 不再一票永久——保留 IP_SUSPECT_HOLD_MS 后清除并丢弃旧样本重评
-        //   （旧实现一旦置真本会话永久 ≤2；且 W2/W4 不是同时段对照，高峰期慢网也会被误判）。
+    /**
+     * ★ r236：记录单连接吞吐到 8 槽环（调用方需持有 s.lock）。
+     */
+    private static void notePerConnRate(Session s, double bpm) {
+        if (bpm <= 0 || Double.isNaN(bpm) || Double.isInfinite(bpm)) {
+            return;
+        }
+        s.r236RateRing[s.r236RingPos % s.r236RateRing.length] = bpm;
+        s.r236RingPos++;
+        if (s.r236RingCount < s.r236RateRing.length) {
+            s.r236RingCount++;
+        }
+    }
+
+    /**
+     * ★ r236：重做 perIpSuspect 判定（调用方需持有 s.lock）。
+     *
+     * <p>旧实现（r202 起）：{@code sampleW4 < sampleW2 * 0.575}，其中 sampleW2 是 window==2 时的
+     * <b>首样本</b>、sampleW4 是 window&gt;=4 时的 EWMA —— 两者不是同一时段（高峰前快、后慢
+     * 会被误报，2315 日志两次：w2=100 w4=54 / w2=659 w4=117），一旦置真 cap 压到 2 且保留 120s。</p>
+     *
+     * <p>r236：只看最近 {@link #IP_RING_SIZE} 片里「相邻两段」：
+     * 近 2 片均值 vs 前 2 片均值，仅当样本齐 8 片、比值 &lt; {@link #IP_SUSPECT_RATIO}(0.575) 且
+     * <b>连续</b> {@link #IP_SUSPECT_STREAK}(2) 次成立才置真（单次波动不算）。
+     * 置真后保留 {@link #IP_SUSPECT_HOLD_MS}(60s) 自动清除并清空环重采。</p>
+     */
+    private static void evaluateIpSuspect(Session s) {
         long now = SystemClock.elapsedRealtime();
         boolean suspect = s.perIpSuspect;
         if (suspect && s.perIpSuspectAt > 0 && now - s.perIpSuspectAt >= IP_SUSPECT_HOLD_MS) {
             suspect = false;
             s.perIpSuspect = false;
             s.perIpSuspectAt = 0L;
-            s.sampleW2 = -1;
-            s.sampleW4 = -1;
+            s.r236RingPos = 0;
+            s.r236RingCount = 0;
+            s.r236LowStreak = 0;
             LOG.i("[pref] ipSuspect clear sk=" + shortSk(s.sk) + " hold=" + IP_SUSPECT_HOLD_MS + "ms");
         }
-        if (s.sampleW2 > 0 && s.sampleW4 > 0 && s.sampleW4 < 0.575 * s.sampleW2) {
-            if (!s.perIpSuspect) {
-                LOG.i("[pref] ipSuspect set sk=" + shortSk(s.sk)
-                        + " w2=" + String.format(java.util.Locale.US, "%.0f", s.sampleW2)
-                        + " w4=" + String.format(java.util.Locale.US, "%.0f", s.sampleW4));
+        if (!suspect && s.r236RingCount >= IP_RING_SIZE) {
+            int n = s.r236RateRing.length;
+            int p = s.r236RingPos;
+            // 最近 2 片 / 更早 2 片（都在同一 8 片窗口内、时间相邻）
+            double recent = (s.r236RateRing[(p - 1 + n) % n] + s.r236RateRing[(p - 2 + n) % n]) / 2.0;
+            double prev = (s.r236RateRing[(p - 3 + n) % n] + s.r236RateRing[(p - 4 + n) % n]) / 2.0;
+            s.r236RecentBpm = recent;
+            s.r236PrevBpm = prev;
+            if (prev > 0 && recent < prev * IP_SUSPECT_RATIO) {
+                s.r236LowStreak++;
+                if (s.r236LowStreak >= IP_SUSPECT_STREAK) {
+                    suspect = true;
+                    s.perIpSuspect = true;
+                    s.perIpSuspectAt = now;
+                    s.r236LowStreak = 0;
+                    LOG.i("[pref] ipSuspect set sk=" + shortSk(s.sk)
+                            + " recent=" + String.format(java.util.Locale.US, "%.0f", recent)
+                            + " prev=" + String.format(java.util.Locale.US, "%.0f", prev)
+                            + " ratio=" + String.format(java.util.Locale.US, "%.2f", recent / prev));
+                }
+            } else {
+                s.r236LowStreak = 0;
             }
-            suspect = true;
-            s.perIpSuspectAt = now;
         }
-        s.perIpSuspect = suspect;
+        if (suspect) {
+            s.perIpSuspect = true;
+        }
+    }
+
+    private void adapt(Session s) {
+        // ★ r236：perIpSuspect 改同段对照（见 evaluateIpSuspect）
+        evaluateIpSuspect(s);
+        boolean suspect = s.perIpSuspect;
         int target = PrefetchController.targetWindow(s.bitrateMbps, s.speed(), s.ewmaBpm,
                 s.window, s.recentErrors(), suspect);
         s.window = PrefetchController.clamp(target, 1, M3u8PrefetchPlan.HARD_MAX_WINDOW);
