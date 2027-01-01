@@ -156,6 +156,10 @@ public final class PrefetchManager {
     private static final int IP_RING_SIZE = 8;
     private static final double IP_SUSPECT_RATIO = 0.575;
     private static final int IP_SUSPECT_STREAK = 2;
+    /** ★ r238：聚合吞吐判据的分组阈值与「加了连接聚合却没涨」的门限。 */
+    private static final int IP_HIGH_CONC = 5;
+    private static final int IP_LOW_CONC = 3;
+    private static final double IP_SCALE_RATIO = 1.05;
     /** ★ r234：慢源时首字节等待上限（慢站 TTFB 常 &gt;1.5s，太短会 302 回源丢掉并发）。 */
     private static final long SLOW_FIRST_BYTE_WAIT_MS = 3000;
     /**
@@ -561,6 +565,8 @@ public final class PrefetchManager {
          * 与后期 W4 EWMA 比，非同段，高峰前快后慢就误报 → cap 7→2 且保留 120s。
          */
         final double[] r236RateRing = new double[8];
+        /** ★ r238：与 r236RateRing 同槽并发的并发数（用于聚合吞吐口径）。 */
+        final int[] r236ConcRing = new int[8];
         int r236RingPos = 0;
         int r236RingCount = 0;
         int r236LowStreak = 0;
@@ -1318,8 +1324,10 @@ public final class PrefetchManager {
         } else if (errs >= 1) {
             cap = Math.min(cap, Math.max(2, cap - 2));
         }
+        // ★ r238：per-IP 疑似时下限从 2 提到 3 —— 032 实证 cap=2 的聚合吞吐(371/382KB/s)
+        //   比 cap=7(484KB/s) 更差；既然加了连接聚合没涨，就没必要砍到 2。
         if (s.perIpSuspect) {
-            cap = Math.min(cap, 2);
+            cap = Math.min(cap, Math.max(3, cap / 2));
         }
         return cap;
     }
@@ -1577,8 +1585,8 @@ public final class PrefetchManager {
                     noteSlowSignal(s, "segSlow dt=" + dt + "ms dur=" + (long) (seg.durationSec * 1000) + "ms");
                 }
                 refreshSlowBoost(s);
-                // ★ r236：同段速率环（替代旧 sampleW2/W4 非同段比较）；见 evaluateIpSuspect
-                notePerConnRate(s, data.length / (double) dt);
+                // ★ r236/r238：速率+并发环（同段对照、聚合吞吐口径）；见 evaluateIpSuspect
+                notePerConnRate(s, data.length / (double) dt, s.prefetchInflight + 1);
                 adapt(s);
                 s.lock.notifyAll();
             }
@@ -1899,13 +1907,19 @@ public final class PrefetchManager {
     }
 
     /**
-     * ★ r236：记录单连接吞吐到 8 槽环（调用方需持有 s.lock）。
+     * ★ r236/r238：记录一片的「单连接吞吐 + 当时的并发数」到环（调用方需持有 s.lock）。
+     *
+     * <p>r238 起同时记并发数：per-IP 限速的本质是「聚合吞吐不随并发增长」，
+     * 只看单连接吞吐会把「链路总带宽饱和（多开连接自然按比例分薄）」误判成限速
+     * —— 032 日志实证 `sk=6bedcb cap=7 时聚合 484KB/s，压到 cap=2 反而 371/382KB/s`。</p>
      */
-    private static void notePerConnRate(Session s, double bpm) {
+    private static void notePerConnRate(Session s, double bpm, int conc) {
         if (bpm <= 0 || Double.isNaN(bpm) || Double.isInfinite(bpm)) {
             return;
         }
-        s.r236RateRing[s.r236RingPos % s.r236RateRing.length] = bpm;
+        int i = s.r236RingPos % s.r236RateRing.length;
+        s.r236RateRing[i] = bpm;
+        s.r236ConcRing[i] = conc <= 0 ? 1 : conc;
         s.r236RingPos++;
         if (s.r236RingCount < s.r236RateRing.length) {
             s.r236RingCount++;
@@ -1919,10 +1933,16 @@ public final class PrefetchManager {
      * <b>首样本</b>、sampleW4 是 window&gt;=4 时的 EWMA —— 两者不是同一时段（高峰前快、后慢
      * 会被误报，2315 日志两次：w2=100 w4=54 / w2=659 w4=117），一旦置真 cap 压到 2 且保留 120s。</p>
      *
-     * <p>r236：只看最近 {@link #IP_RING_SIZE} 片里「相邻两段」：
-     * 近 2 片均值 vs 前 2 片均值，仅当样本齐 8 片、比值 &lt; {@link #IP_SUSPECT_RATIO}(0.575) 且
-     * <b>连续</b> {@link #IP_SUSPECT_STREAK}(2) 次成立才置真（单次波动不算）。
-     * 置真后保留 {@link #IP_SUSPECT_HOLD_MS}(60s) 自动清除并清空环重采。</p>
+     * <p>r236：同段相邻两段比较（替代早期/后期非同段样本）。</p>
+     *
+     * <p>★ r238：<b>改成聚合吞吐口径</b>。per-IP 限速的判据应是「并发上去、聚合没上去」，
+     * 而不是「单连接变慢」——链路饱和时后者必然发生。做法：取环里最近样本，
+     * 按并发分组：高并发（≥{@link #IP_HIGH_CONC}）与低并发（≤{@link #IP_LOW_CONC}）各算
+     * 聚合吞吐 = 单连接吞吐 × 并发；仅当两组样本都 ≥2 片、且
+     * {@code aggHigh < aggLow × IP_SCALE_RATIO(1.05)}（加了连接聚合却没涨）且连续 2 次成立才置真。</p>
+     *
+     * <p>置真后保留 {@link #IP_SUSPECT_HOLD_MS}(60s) 自动清除并清空环重采；
+     * 抑制时 `cap` 下限从 2 提高到 3（032 实证 cap=2 比 cap=7 更慢，没必要砍那么狠）。</p>
      */
     private static void evaluateIpSuspect(Session s) {
         long now = SystemClock.elapsedRealtime();
@@ -1938,26 +1958,51 @@ public final class PrefetchManager {
         }
         if (!suspect && s.r236RingCount >= IP_RING_SIZE) {
             int n = s.r236RateRing.length;
-            int p = s.r236RingPos;
-            // 最近 2 片 / 更早 2 片（都在同一 8 片窗口内、时间相邻）
-            double recent = (s.r236RateRing[(p - 1 + n) % n] + s.r236RateRing[(p - 2 + n) % n]) / 2.0;
-            double prev = (s.r236RateRing[(p - 3 + n) % n] + s.r236RateRing[(p - 4 + n) % n]) / 2.0;
-            s.r236RecentBpm = recent;
-            s.r236PrevBpm = prev;
-            if (prev > 0 && recent < prev * IP_SUSPECT_RATIO) {
-                s.r236LowStreak++;
-                if (s.r236LowStreak >= IP_SUSPECT_STREAK) {
-                    suspect = true;
-                    s.perIpSuspect = true;
-                    s.perIpSuspectAt = now;
+            double hiSum = 0, loSum = 0;
+            int hiN = 0, loN = 0;
+            for (int k = 0; k < n; k++) {
+                double bpm = s.r236RateRing[k];
+                int conc = s.r236ConcRing[k];
+                if (bpm <= 0 || conc <= 0) {
+                    continue;
+                }
+                if (conc >= IP_HIGH_CONC) {
+                    hiSum += bpm * conc;
+                    hiN++;
+                } else if (conc <= IP_LOW_CONC) {
+                    loSum += bpm * conc;
+                    loN++;
+                }
+            }
+            if (hiN >= 2 && loN >= 2) {
+                double aggHigh = hiSum / hiN;
+                double aggLow = loSum / loN;
+                s.r236RecentBpm = aggHigh;
+                s.r236PrevBpm = aggLow;
+                if (aggLow > 0 && aggHigh < aggLow * IP_SCALE_RATIO) {
+                    s.r236LowStreak++;
+                    if (s.r236LowStreak >= IP_SUSPECT_STREAK) {
+                        suspect = true;
+                        s.perIpSuspect = true;
+                        s.perIpSuspectAt = now;
+                        s.r236LowStreak = 0;
+                        LOG.i("[pref] ipSuspect set sk=" + shortSk(s.sk)
+                                + " aggHigh=" + String.format(java.util.Locale.US, "%.0f", aggHigh)
+                                + " aggLow=" + String.format(java.util.Locale.US, "%.0f", aggLow)
+                                + " scale=" + String.format(java.util.Locale.US, "%.2f", aggHigh / aggLow)
+                                + " hiN=" + hiN + " loN=" + loN);
+                    }
+                } else {
                     s.r236LowStreak = 0;
-                    LOG.i("[pref] ipSuspect set sk=" + shortSk(s.sk)
-                            + " recent=" + String.format(java.util.Locale.US, "%.0f", recent)
-                            + " prev=" + String.format(java.util.Locale.US, "%.0f", prev)
-                            + " ratio=" + String.format(java.util.Locale.US, "%.2f", recent / prev));
                 }
             } else {
-                s.r236LowStreak = 0;
+                // 并发分组样本不足 → 不在本轮下结论（避免只剩单并发时的误判）
+                s.r236LowStreak++;
+                if (s.r236LowStreak >= IP_SUSPECT_STREAK * 4) {
+                    s.r236LowStreak = 0;
+                    s.r236RingPos = 0;
+                    s.r236RingCount = 0;
+                }
             }
         }
         if (suspect) {

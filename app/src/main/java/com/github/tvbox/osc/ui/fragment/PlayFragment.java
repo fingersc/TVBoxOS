@@ -2338,6 +2338,9 @@ public class PlayFragment extends BaseLazyFragment {
 
     private int autoRetryCount = 0;
     private long lastRetryTime = 0;  // 记录上次调用时间（毫秒）
+    /** ★ r238：瞬时网络错误的宽限重试记录（同一 URL 20s 内只宽限一次）。 */
+    private String lastTransientGraceUrl = "";
+    private long lastTransientGraceAt = 0;
 
     private boolean allowSwitchPlayer = true;
     private boolean hasAutoSwitchedPlayer = false;
@@ -2564,6 +2567,35 @@ public class PlayFragment extends BaseLazyFragment {
      */
     boolean autoRetryLineOnly() {
         long currentTime = System.currentTimeMillis();
+        // ★ r238：瞬时网络/DNS 错误（UnknownHostException / SSL handshake timed out / reset by peer）
+        //   不再立刻判「线路耗尽」换站 —— 先对同一 URL 宽限重试一次（1.5s 后），
+        //   同一 URL 20s 内只宽限一次，避免死循环。
+        //   真机证据：2315 23:19:01、032 00:33:48 切源后 1.0–1.2s 内 manifest UnknownHost 即被判死。
+        try {
+            boolean transientNet = webPlayUrl != null && !webPlayUrl.isEmpty()
+                    && xyz.doikki.videoplayer.exo.ExoMediaPlayer.lastErrorWasTransientNet(5000L);
+            boolean graceOnceForUrl = !webPlayUrl.equals(lastTransientGraceUrl)
+                    || currentTime - lastTransientGraceAt > 20000;
+            if (transientNet && graceOnceForUrl) {
+                lastTransientGraceUrl = webPlayUrl;
+                lastTransientGraceAt = currentTime;
+                LOG.sw("[FB] autoRetry transientNet grace retry in 1500ms url=" + webPlayUrl);
+                final String u = webPlayUrl;
+                final HashMap<String, String> h = webHeaderMap;
+                if (mHandler != null) {
+                    mHandler.postDelayed(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (mVideoView != null && u != null && u.equals(webPlayUrl)) {
+                                playUrl(u, h);
+                            }
+                        }
+                    }, 1500);
+                }
+                return true;
+            }
+        } catch (Throwable ignored) {
+        }
         if (currentTime - lastRetryTime > 60_000) {
             LOG.i("echo-reset-autoRetryCount");
             autoRetryCount = 0;

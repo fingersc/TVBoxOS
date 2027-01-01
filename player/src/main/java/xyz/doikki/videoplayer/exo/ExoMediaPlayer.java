@@ -375,6 +375,8 @@ public class ExoMediaPlayer extends AbstractPlayer implements Player.Listener {
     // 让 PlayFragment 决定是"只换线"还是"允许换内核"。分类与换线/翻族逻辑完全解耦。
     private static volatile boolean sLastErrorIo;
     private static volatile long sLastErrorAt;
+    /** ★ r238：最近一次上报错误的原始异常（静态版，供 {@link #lastErrorWasTransientNet} 使用）。 */
+    private static volatile Throwable sLastErrorCause;
     /**
      * r226-fix：最近一次播放异常的原始对象。必须留着它，因为"上报给上层"有<b>两个</b>出口
      * （正常失败路径 + 翻族看门狗超时路径），后者拿不到 PlaybackException，
@@ -386,6 +388,7 @@ public class ExoMediaPlayer extends AbstractPlayer implements Player.Listener {
     private void notifyErrorToUpper() {
         sLastErrorIo = isIoLikeError(mLastErrorCause);
         sLastErrorAt = android.os.SystemClock.elapsedRealtime();
+        sLastErrorCause = mLastErrorCause;
         if (mPlayerEventListener != null) {
             mPlayerEventListener.onError();
         }
@@ -416,6 +419,45 @@ public class ExoMediaPlayer extends AbstractPlayer implements Player.Listener {
             return Long.MAX_VALUE;
         }
         return android.os.SystemClock.elapsedRealtime() - sLastErrorAt;
+    }
+
+    /**
+     * ★ r238：最近一次上报的错误是否是「瞬时网络/DNS 类」——{@link java.net.UnknownHostException}
+     * 或 SSL 握手超时/被 reset。
+     *
+     * <p>真机证据（2315 23:19:01、032 00:33:48）：切到新源后 1.0–1.2s 内，manifest 请求报
+     * {@code UnknownHostException: Unable to resolve host "ppvod01.6g9ba6.com"} /
+     * {@code SSL handshake timed out}，随即被判「线路耗尽」换站；其实这类错误多为瞬时 DNS/网络抖动，
+     * 同一 URL 隔 1–2s 重试即可能成功。上层据此给一次宽限重试，而不是立刻放弃该源。</p>
+     */
+    public static boolean lastErrorWasTransientNet(long maxAgeMs) {
+        if (sLastErrorAt <= 0 || sLastErrorCause == null) {
+            return false;
+        }
+        if (android.os.SystemClock.elapsedRealtime() - sLastErrorAt > maxAgeMs) {
+            return false;
+        }
+        return isTransientNet(sLastErrorCause);
+    }
+
+    /** 异常链里是否含 UnknownHostException / SSL 握手超时或 reset。 */
+    private static boolean isTransientNet(Throwable e) {
+        int guard = 0;
+        for (Throwable t = e; t != null && guard < 8; guard++) {
+            if (t instanceof java.net.UnknownHostException) {
+                return true;
+            }
+            String m = t.getMessage();
+            if (m != null) {
+                String low = m.toLowerCase(java.util.Locale.US);
+                if (low.contains("ssl handshake timed out") || low.contains("ssl handshake aborted")
+                        || low.contains("connection reset by peer")) {
+                    return true;
+                }
+            }
+            t = t.getCause();
+        }
+        return false;
     }
 
     /** 异常链里出现 {@link java.io.IOException}，或 errorCode 落在 {@code ERROR_CODE_IO_*} 区间（2000–2999）。 */
