@@ -84,6 +84,29 @@ public final class EpisodeNameMatcher {
             Pattern.compile("第\\s*(\\d{1,3})\\s*[期集话]\\D{0,8}(?:19|20)\\d{6}");
 
     /**
+     * ★ r239：与 {@link #DATE_ORD_HYBRID_MAIN} <b>相反方向</b>的「双编号正片名」——
+     * {@code 第1集 第20261201期} / {@code 第1集 20261201}（无「期」字也要认）。
+     *
+     * <p><b>为什么需要</b>：《魔力歌》类源把集名写成「第N集」+ 播出日期两个编号。
+     * {@link #parse} 会先把「第1集」认成 ORDINAL 域，随后 {@link #isLeadingOrdinal}
+     * 走 {@link #ORD_THEN_DATE} 分支，匹配起点左侧是「第」字 ⇒ {@code leadingPrefixOk}
+     * 见到汉字即否决 ⇒ 判成【非正片】。后果同 r137：{@code DetailActivity} 的
+     * nonMainSafe 层抢先拦截 ⇒ {@code findIndexForNonMain} 恒 -1 ⇒ 切源显示"匹配不到"，
+     * 而实际 {@code score=80} 本可命中。</p>
+     *
+     * <p><b>口径</b>：「第N集/期」与「第YYYYMMDD期 / YYYYMMDD」都是<b>编号</b>而非内容词；
+     * 两者之间只允许空格/标点（不允许汉字，避免把「第1集 精彩回顾」放进来）。
+     * 名字必须以「第N集/期」<b>开头</b>，且日期之后只能是分段/空白/标点。</p>
+     *
+     * <p><b>不放行</b>：{@code 超前营业第2期}、{@code 20260809超前企划第1期}、
+     * {@code 第1集 精彩回顾} —— 这些仍判衍生。</p>
+     */
+    private static final Pattern ORD_DATE_DUAL_MAIN =
+            Pattern.compile("^\\s*第\\s*\\d{1,3}\\s*[期集话]"
+                    + "[\\s:：·\\-_/\\\\|,，、()（）\\[\\]【】]*"
+                    + "(?:第\\s*)?(?:19|20)\\d{6}\\s*期?");
+
+    /**
      * ★ v99-r41：与 {@link #DATE_THEN_ORD} 同形，但额外捕获「日期与期号之间的中段」。
      *
      * <p>用途：区分 {@code 20260906第2期上}（中段为空 ⇒ 正片）与
@@ -1143,6 +1166,16 @@ public final class EpisodeNameMatcher {
         if (DATE_ORD_HYBRID_MAIN.matcher(name).find()) {
             return true;
         }
+        // ★ r239：反向双编号正片名 —— {@code 第1集 第20261201期} / {@code 第1集 20261201}。
+        //   与上面 r137 的 r 同理：「第N集」和「第YYYYMMDD期 / YYYYMMDD」都是编号，
+        //   不是内容词。只不过这次期号在前、日期在后，isLeadingOrdinal 走 ORD_THEN_DATE
+        //   分支时前缀是「第」字 ⇒ leadingPrefixOk 判含中文 ⇒ 误判衍生
+        //   ⇒ nonMainSafe 层抢先拦截 ⇒ 切源「匹配不到」。
+        //   要求：整名以「第N集/期」开头，其后只接分隔符 + 日期（+ 可选「期」）。
+        //   残留的内容词由方法开头的 NON_MAIN_FEATURE 与下面的 isLeadingOrdinal 继续把关。
+        if (ORD_DATE_DUAL_MAIN.matcher(name).find() && dualNumberingResidueClean(name)) {
+            return true;
+        }
         EpisodeKey key = parse(name);
         if (key.domain == DOMAIN_ORDINAL && key.ordinal > 0) {
             return isLeadingOrdinal(name);
@@ -1162,6 +1195,30 @@ public final class EpisodeNameMatcher {
         // ★ r119 方案B：电影身份不再在此纯名字函数里判（它无"线路/集数"上下文）。
         //   改由 DetailActivity 调 isMovieMain(name, countSeriesEpisodes(vodInfo)) 按「集数≤N 且 格式词」判定。
         return false;
+    }
+
+    /**
+     * ★ r239：{@link #ORD_DATE_DUAL_MAIN} 命中后，再确认「日期之后没有汉字内容词」。
+     *
+     * <p>把开头的「第N集/期」+ 分隔符 + 日期（+「期」）整段剥掉，剩下的部分：
+     * 去掉括号内容、分段标记（上/中/下）、标点与空白后必须为空。
+     * 例如 {@code 第1集 第20261201期 上} 通过；{@code 第1集 第20261201期 精彩回顾} 不通过
+     * （后者已被 {@link #NON_MAIN_FEATURE} 拦下，这里是第二道保险）。</p>
+     */
+    private static boolean dualNumberingResidueClean(String name) {
+        try {
+            java.util.regex.Matcher m = ORD_DATE_DUAL_MAIN.matcher(name);
+            if (!m.find()) {
+                return false;
+            }
+            String rest = name.substring(m.end());
+            rest = BRACKET_CONTENT.matcher(rest).replaceAll("");
+            rest = PART_TAIL.matcher(rest).replaceAll("");
+            rest = MAIN_RESIDUE_JUNK.matcher(rest).replaceAll("");
+            return !HAS_CJK.matcher(rest).find();
+        } catch (Throwable t) {
+            return false;
+        }
     }
 
     /**

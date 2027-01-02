@@ -608,7 +608,17 @@ public class DetailActivity extends BaseActivity {
                         firstReverse=false;
                     }
                 } else {
-                    jumpToPlay();
+                    // ★ r239：关闭预览（showPreview=false）时，点「全屏」原先是**无条件** jumpToPlay()，
+                    //   而 jumpToPlay() 会 setData() → play(false)，把正在播的这一轮推倒重来。
+                    //   用户现象：「视频正常起播后点全屏，打断播放、重新切源（黑屏 loading 后再开播）」。
+                    //   这里与 r215 的 firstReverse 分支保持一致：已有活跃播放会话时，
+                    //   只切全屏布局（enterFullPreview），不重设数据。
+                    if (isPlayFragmentAlive()) {
+                        LOG.sw("[FB] skip jumpToPlay trigger=tvPlay playing=true full=" + fullWindows);
+                        enterFullPreview();
+                    } else {
+                        jumpToPlay();
+                    }
                 }
             }
         });
