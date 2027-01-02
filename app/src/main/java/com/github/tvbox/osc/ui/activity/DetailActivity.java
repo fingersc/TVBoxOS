@@ -3674,7 +3674,9 @@ public class DetailActivity extends BaseActivity {
         }
         // ★ r239：定位器无解但有列表上下文时，再试「同日分P标签等价」（情况1）：
         //   旧源 20261219下 ↔ 新源 第20261219期；或旧源 上/下 ↔ 新源 上 + 无标记。
-        if (sameDayGroupEquivalent(expectedName, currentName, names)) {
+        //   本方法为 static，拿不到实例字段 detailFallbackSourceNames，故走单侧判据
+        //   （已知列表 = 目标源列表；任一侧当天正片唯一即可判，够用且不会误放行）。
+        if (EpisodeNameMatcher.sameEpisodeByDayGroupOneSide(expectedName, currentName, names)) {
             LOG.sw("[FB] confirmByDayGroup expected=" + expectedName + " actual=" + currentName);
             return true;
         }
@@ -5038,14 +5040,6 @@ public class DetailActivity extends BaseActivity {
         }
         List<VodInfo.VodSeries> playing = getPlayingSeriesList();
         List<String> newNames = playing == null ? null : seriesNames(playing);
-        return sameDayGroupEquivalent(a, b, newNames);
-    }
-
-    /** ★ r239：同上，但由调用方显式给出「新源列表」（static 场景，如 confirmSameEpisodeInList）。 */
-    private static boolean sameDayGroupEquivalent(String a, String b, List<String> newNames) {
-        if (TextUtils.isEmpty(a) || TextUtils.isEmpty(b)) {
-            return false;
-        }
         List<String> oldNames = detailFallbackSourceNames;
         if (oldNames != null && !oldNames.isEmpty()) {
             return EpisodeNameMatcher.sameEpisodeByDayGroup(a, b, oldNames, newNames);
