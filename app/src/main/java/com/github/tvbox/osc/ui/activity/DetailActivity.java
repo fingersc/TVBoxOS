@@ -3669,13 +3669,32 @@ public class DetailActivity extends BaseActivity {
             names.add(s == null || s.name == null ? "" : s.name);
         }
         int idx = EpisodeNameMatcher.findIndex(expectedName, names);
-        if (idx >= 0 && idx < names.size()) {
-            return TextUtils.equals(names.get(idx), currentName);
+        if (idx >= 0 && idx < names.size() && TextUtils.equals(names.get(idx), currentName)) {
+            return true;
         }
-        // ★ r239：定位器无解但有列表上下文时，再试「同日分P标签等价」（情况1）：
-        //   旧源 20261219下 ↔ 新源 第20261219期；或旧源 上/下 ↔ 新源 上 + 无标记。
-        //   本方法为 static，拿不到实例字段 detailFallbackSourceNames，故走单侧判据
-        //   （已知列表 = 目标源列表；任一侧当天正片唯一即可判，够用且不会误放行）。
+        // ★ r239 修正：上面原来是「findIndex 有结果就直接 return equals(...)」，于是
+        //   findIndex 落到 idx 但名字不全等时**立即 false**，后面新增的同日组补判根本走不到。
+        //   实测（0102-1349 日志 id=52758）：
+        //     nameDateAnchor date=20261219 ord=2 part=3 -> idx=24 tgt=20261219第2期下
+        //     expected=第20261219期 actual=20261219第2期下  → alignNoEpisode（误拒）
+        //   该源当日 20261219 有「上/下」两段，旧源是无标记整期 ⇒ 正是情况1，应当放行。
+        //
+        //   补判（仅当定位器给出的条目属于「同日正片」时才有意义）：
+        //   · 同日分P标签等价（情况1）：expected 无标记、目标当日正片唯一 / 分段一致；
+        //   · 名字级严格判定（保留 r218 的跨轴守卫，已在方法开头拦过）。
+        boolean sameDateCandidate = idx >= 0 && idx < names.size()
+                && EpisodeNameMatcher.dateOf(expectedName) > 0
+                && EpisodeNameMatcher.dateOf(expectedName) == EpisodeNameMatcher.dateOf(names.get(idx));
+        if (sameDateCandidate
+                && EpisodeNameMatcher.sameEpisodeByDayGroupOneSide(expectedName, currentName, names)) {
+            LOG.sw("[FB] confirmByDayGroup expected=" + expectedName + " actual=" + currentName
+                    + " idx=" + idx + " tgt=" + (idx < names.size() ? names.get(idx) : "-"));
+            return true;
+        }
+        if (idx >= 0 && idx < names.size()) {
+            return false;      // 定位器有结论且与 currentName 不同名、也不构成同日等价 ⇒ 不同集
+        }
+        // 定位器无解：再试同日组等价（覆盖 currentName 不带日期的写法），最后退回严格判定
         if (EpisodeNameMatcher.sameEpisodeByDayGroupOneSide(expectedName, currentName, names)) {
             LOG.sw("[FB] confirmByDayGroup expected=" + expectedName + " actual=" + currentName);
             return true;

@@ -6059,13 +6059,17 @@ long expected = dayNumberOf(firstDate) + period * (ordinal - 1);
         if (pa != PART_NONE && pb != PART_NONE) {
             return pa == pb;
         }
-        // 至少一侧无标记：无标记 = 整期，另一侧的上/下才是标签。
-        // 已知列表里该日正片只有 1 条才等价（多条时无法判断补位，保守拒绝）。
-        java.util.List<String> g = sameDateMainSiblings(a, knownList);
-        if (g.isEmpty()) {
-            g = sameDateMainSiblings(b, knownList);
+        // 至少一侧无标记：无标记 = 整期（覆盖该日全部正片），带标记 = 该日的某一段。
+        //   ★ r239 修正（0102-1349 日志 id=52758）：
+        //     原实现要求「该日正片只有 1 条」过严。该源当日 20261219 有 上/下 两段
+        //     （20 261219第2期上、20261219第2期下），旧源是无标记的 第20261219期，
+        //     落点已选到当天条目（idx=24），却因「组内 2 条」被判 false ⇒ alignNoEpisode。
+        //     正确口径：整期覆盖该日所有分段，故只要「另一侧确实是该日正片组的成员」即同一集。
+        java.util.List<String> group = sameDateMainSiblings(a, knownList);
+        if (group.isEmpty()) {
+            group = sameDateMainSiblings(b, knownList);
         }
-        return !g.isEmpty() && g.size() == 1;
+        return !group.isEmpty();      // 能定位到该日正片组 ⇒ 整期与其中任一分段同属一集
     }
 
     /**
