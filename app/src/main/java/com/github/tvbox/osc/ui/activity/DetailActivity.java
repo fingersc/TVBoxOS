@@ -1997,12 +1997,43 @@ public class DetailActivity extends BaseActivity {
                         //   就不要再放行：宁可拒这个源，也不按 index 0 猜一集播出去。
                         boolean anchorMissingButNoMatch = TextUtils.isEmpty(expectedName)
                                 && detailFallbackRestoreNoContentMatch;
+                        // ★ r239：双编号自相矛盾守卫（用户 0102 口径）。
+                        //   条目名同时给了日期和期号（如「20260320(第2期上)」），若日期表里
+                        //   该日期**多数源**支持的期号与此处显式期号不一致 ⇒ 无法确定以谁为准
+                        //   ⇒ 跳过该源（宁可不切，不错切）。
+                        //   只在「已经有较多证据」时才会判出（见 isSelfContradictoryDualNumbering
+                        //   内部的多数票门槛），冷启动无票时一律放行，不会误杀。
+                        boolean dualContradict = false;
+                        String dualProbe = TextUtils.isEmpty(expectedName)
+                                ? detailFallbackAnchorEpisode : expectedName;
+                        if (!TextUtils.isEmpty(dualProbe) && !TextUtils.isEmpty(vod_name)) {
+                            int dualDate = EpisodeNameMatcher.dateOf(dualProbe);
+                            // ★ 注意：这里用 extractOrdinal 而不是 leadingOrdinalOf ——
+                            //   后者只认"紧跟期/集"的标准写法，对「第 143 集 20260320(第2期上)」
+                            //   这种带空格的写法返回 -1，会让整个守卫失效。
+                            int dualOrd = EpisodeNameMatcher.extractOrdinal(dualProbe);
+                            // 「第 143 集 20260320(第2期上)」的主期号是 143（集号），
+                            // 真正参与日期对应的是括号里的「第2期」，故取次期号。
+                            int dualSecond = EpisodeNameMatcher.secondaryOrdinal(dualProbe, dualOrd);
+                            int ordForCheck = dualSecond > 0 ? dualSecond : dualOrd;
+                            if (dualDate > 0 && ordForCheck > 0 && ordForCheck < 1000
+                                    && EpisodeNameMatcher.isSelfContradictoryDualNumbering(
+                                            vod_name, dualDate, EpisodeNameMatcher.extractPart(dualProbe), ordForCheck)) {
+                                dualContradict = true;
+                                LOG.sw("[FB] dualContradict source=" + sourceKey + " id=" + vodId
+                                        + " ep=" + dualProbe + " date=" + dualDate
+                                        + " declOrd=" + ordForCheck
+                                        + " tableOrd=" + EpisodeNameMatcher.lookupOrdinalOfDate(
+                                                vod_name, dualDate, EpisodeNameMatcher.extractPart(dualProbe)));
+                            }
+                        }
                         if ((!TextUtils.isEmpty(expectedName) && !sameEpisodeConfirmed) || partConflict
-                                || anchorMissingButNoMatch) {
+                                || anchorMissingButNoMatch || dualContradict) {
                             LOG.sw("[FB] alignNoEpisode source=" + sourceKey + " id=" + vodId
                                     + " expected=" + (TextUtils.isEmpty(expectedName) ? detailFallbackAnchorEpisode : expectedName)
                                     + " actual=" + currentEpisode.name
                                     + " partConflict=" + partConflict
+                                    + " dualContradict=" + dualContradict
                                     + " userPicked=" + (fallbackResult ? 0 : 1)
                                     + " alignFailover=" + switchSession.alignFailover());
                             detailFallbackLoadingCandidate = false;

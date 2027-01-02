@@ -848,7 +848,17 @@ public final class EpisodeNameMatcher {
         }
         // ── 轴 2：序号轴（两侧都有期/集序号）──
         if (cur.epOrdinal > 0 && tgt.epOrdinal > 0) {
-            if (cur.epOrdinal != tgt.epOrdinal) {
+            // ★ r239：双编号名（{@code 第 143 集 20260320(第2期上)}）的 epOrdinal 是「第143集」，
+            //   而目标源写的是「第2期上」—— 143 vs 2 直接判 0，导致「只按日期能切、
+            //   按节目期号切不了」。用户 0102 明确要求：日期和括号里的期号**都要能切到**。
+            //   这里把括号内/名内的「第N期」也取出来作为**候选期号**，任一相同即算同一集。
+            int curAlt = secondaryOrdinalOf(currentName, cur.epOrdinal);
+            int tgtAlt = secondaryOrdinalOf(targetName, tgt.epOrdinal);
+            boolean ordSame = cur.epOrdinal == tgt.epOrdinal;
+            if (!ordSame && curAlt > 0 && curAlt == tgt.epOrdinal) ordSame = true;
+            if (!ordSame && tgtAlt > 0 && tgtAlt == cur.epOrdinal) ordSame = true;
+            if (!ordSame && curAlt > 0 && curAlt == tgtAlt) ordSame = true;
+            if (!ordSame) {
                 return 0;
             }
             if (normalizePart(cur.part) != normalizePart(tgt.part)) {
@@ -882,6 +892,51 @@ public final class EpisodeNameMatcher {
         }
         // 跨域/一侧不可识别：单条不判定，交由列表级对齐处理
         return 0;
+    }
+
+    /**
+     * ★ r239：取「次期号」—— 名字里**除主期号外**的另一个 1~3 位「第N期/集/话」序号。
+     *
+     * <p>双编号名（{@code 第 143 集 20260320(第2期上)}）里，{@link #parse} 取到的是最靠前的
+     * 「第143集」；而节目本身的期号是括号里的「第2期」。切到只写「第2期上」的源时，
+     * 必须能按这个次期号对齐，否则「只按日期能切、按期号切不了」。</p>
+     *
+     * @param name 待解析的名字
+     * @param primary 主期号（会被排除，避免重复）
+     * @return 次期号；没有第二个则返回 -1
+     */
+    private static int secondaryOrdinalOf(String name, int primary) {
+        return secondaryOrdinal(name, primary);
+    }
+
+    /**
+     * ★ r239：公开版「次期号」—— 见 {@link #secondaryOrdinalOf(String, int)}。
+     *
+     * <p>供 {@code DetailActivity} 判断双编号条目（{@code 第 143 集 20260320(第2期上)}）
+     * 真正参与「日期↔期号」对应的是括号里的期号，而不是最前面的集号。</p>
+     */
+    public static int secondaryOrdinal(String name, int primary) {
+        if (TextUtils.isEmpty(name)) {
+            return -1;
+        }
+        try {
+            // 只认 1~3 位，排除「第20260320期」这种日期包裹式（8 位）
+            java.util.regex.Matcher m =
+                    java.util.regex.Pattern.compile("第\\s*(\\d{1,3})\\s*[期集话]").matcher(name);
+            while (m.find()) {
+                int v;
+                try {
+                    v = Integer.parseInt(m.group(1));
+                } catch (Exception ex) {
+                    continue;
+                }
+                if (v > 0 && v != primary) {
+                    return v;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return -1;
     }
 
     /**
@@ -3026,10 +3081,31 @@ public final class EpisodeNameMatcher {
     //   r126：日期表口径修正(L1.6 改用旧源/期号式源建表) + 丢弃历史错误表，故 bump 到 3。
     //   r127：删除「>=3 衍生标记」门槛(会误杀干净日期源致整对不建表)；并丢弃该门槛下可能错建的旧表，故 bump 到 4。
     //   r140：日期表新增「同日位置」维度（一天多集：20261022-01/-02、第3期上/下），键空间变化，旧表作废，故 bump 到 6。
-    private static final int TBL_PERSIST_VERSION = 7;   // ★ r143：同日多期按序建表修复后，旧表(6)作废重建
+    private static final int TBL_PERSIST_VERSION = 8;   // ★ r239：票数机制（date→{ord→票}），旧表(7)作废重建
     // 冲突墓碑：不同源给出矛盾映射时,该键一律作废(宁缺毋滥),避免持久化后被错误引导
     private static final java.util.Set<String> TBL_CONFLICT =
             java.util.Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<String, Boolean>());
+
+    // ==================== ★ r239：票数机制 ====================
+    //
+    // 用户口径（0102 确认）：
+    //   「多数源都把 20260320 与第8期对应，则遇到 20260320(第2期) 时跳过此源，
+    //     因为无法确定以 20260320 为准还是以第2期为准。」
+    //
+    // 原有 TBL_DATE_TO_ORD / TBL_ORD_TO_DATE 是**单值**映射，遇到矛盾就"强 vs 强双向作废"，
+    // 于是一个错源就能把整条映射毁掉。改为在其旁边并行维护**票数表**：
+    //   票键 = showKey → "d{date}|{part}" → (ord, part) → 票数
+    // 建表时按「源+集」去重后累加（同一源同一集重复解析不刷票）。
+    // 查询时：最高票唯一 → 采用；有并列/无票 → 回落到老的单值表。
+    // 冲突判定：某条目自带的括号期号与"日期换算期号"不一致，且该日期多数票支持的是**别的**期号
+    //   ⇒ 该条目自相矛盾 ⇒ 调用方跳过该源（宁可不切，不错切）。
+    private static final Map<String, Map<String, Map<String, Double>>> TBL_DATE_VOTES =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    /** 去重记录：showKey → "源|集名" → true。同一源同一条目只计一票。 */
+    private static final Map<String, java.util.Set<String>> TBL_VOTE_SEEN =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    /** 多数决门槛：最高票至少占总票数的该比例（0.34 ≈ 只要没有更强反证就算多数）。 */
+    private static final double TBL_VOTE_MAJORITY = 0.34;
     // r128：证据级别（**仅内存、不落盘**）。STRONG=名字自证（混合名/锚点/learn+rankConsistent）；
     //   WEAK=按正片序逐条对齐的推断。键 = showKey + "#" + (o…|d…)。
     //   规则：STRONG 可覆盖 WEAK/旧记录；WEAK 永不覆盖既有、也不作废；同级(STRONG-STRONG 或 WEAK-WEAK)矛盾双向作废。
@@ -3049,6 +3125,120 @@ public final class EpisodeNameMatcher {
     // ★ r140：日期→期号表支持「同一天多集」。分段键(0..3)之外，用 1000+同日位置 作独立键空间：
     //   20261022 的第 1/2 集分别为 d20261022|1001、d20261022|1002，互不冲突，也不会与 上/下 分段键混淆。
     private static final int POS_BASE = 1000;
+
+    // ---------------- ★ r239：票数机制 内部实现 ----------------
+
+    /**
+     * 记一票。按「源+集」去重：同一 {@code srcKey + name} 在同一 showKey 下只计一票。
+     *
+     * @param showKey 剧名 key
+     * @param date    播出日期
+     * @param part    分段键（0..3，或 POS_BASE+同日位置）
+     * @param ord     该日期对应的期号
+     * @param srcKey  证据来源标识（源 key；传 null/空则不去重，按调用方自行保证）
+     * @param name    条目名（去重用的第二维）
+     */
+    private static void tblVote(String showKey, int date, int part, int ord,
+                                String srcKey, String name) {
+        if (TextUtils.isEmpty(showKey) || date <= 0 || ord < 0) return;
+        try {
+            // 去重：同一源同一条目只计一次
+            if (!TextUtils.isEmpty(srcKey)) {
+                String seenKey = srcKey + "|" + (name == null ? "" : name);
+                java.util.Set<String> seen = TBL_VOTE_SEEN.get(showKey);
+                if (seen == null) {
+                    seen = java.util.Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<String, Boolean>());
+                    TBL_VOTE_SEEN.put(showKey, seen);
+                }
+                if (!seen.add(seenKey)) {
+                    return;                       // 已经计过票，不重复累加
+                }
+            }
+            Map<String, Map<String, Double>> byDate = TBL_DATE_VOTES.get(showKey);
+            if (byDate == null) {
+                byDate = new java.util.concurrent.ConcurrentHashMap<>();
+                TBL_DATE_VOTES.put(showKey, byDate);
+            }
+            String dk = tblDateKey(date, part);
+            Map<String, Double> byOrd = byDate.get(dk);
+            if (byOrd == null) {
+                byOrd = new java.util.concurrent.ConcurrentHashMap<>();
+                byDate.put(dk, byOrd);
+            }
+            String ok = tblOrdKey(ord, normalizePart(part >= POS_BASE ? PART_NONE : part));
+            Double cur = byOrd.get(ok);
+            byOrd.put(ok, (cur == null ? 0d : cur) + 1d);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 取某日期某分段的最高票期号；无票或并列返回 -1。 */
+    private static int tblTopOrdinal(String showKey, int date, int part) {
+        return tblTopOrdinal(showKey, date, part, 0);
+    }
+
+    /**
+     * 取最高票期号。
+     *
+     * @param excludeOrd 若 &gt;0，统计总票时排除该期号（用于判断"是否有更强反证"）
+     * @return 最高票期号；无票 / 并列 / 占比不足 {@link #TBL_VOTE_MAJORITY} 时返回 -1
+     */
+    private static int tblTopOrdinal(String showKey, int date, int part, int excludeOrd) {
+        if (TextUtils.isEmpty(showKey) || date <= 0) return -1;
+        try {
+            Map<String, Map<String, Double>> byDate = TBL_DATE_VOTES.get(showKey.trim());
+            if (byDate == null) return -1;
+            Map<String, Double> byOrd = byDate.get(tblDateKey(date, part));
+            if (byOrd == null) return -1;
+            int bestOrd = -1;
+            double best = -1d, total = 0d, second = -1d;
+            for (Map.Entry<String, Double> e : byOrd.entrySet()) {
+                String k = e.getKey();
+                double v = e.getValue() == null ? 0d : e.getValue();
+                int bar = k.indexOf('|');
+                int o;
+                try { o = Integer.parseInt(k.substring(1, bar)); } catch (Exception ex) { continue; }
+                if (excludeOrd > 0 && o == excludeOrd) continue;
+                total += v;
+                if (v > best) {
+                    if (bestOrd >= 0) second = best;
+                    best = v;
+                    bestOrd = o;
+                } else if (v > second) {
+                    second = v;
+                }
+            }
+            if (bestOrd < 0 || total <= 0d) return -1;
+            if (best == second) return -1;                       // 并列 → 不下结论
+            if (best / total < TBL_VOTE_MAJORITY) return -1;     // 占比不足 → 不下结论
+            return bestOrd;
+        } catch (Throwable t) {
+            return -1;
+        }
+    }
+
+    /**
+     * ★ r239：判断一条「日期 + 括号期号」混合名是否<b>自相矛盾</b>。
+     *
+     * <p>名字同时给了日期 D 和期号 O（如 {@code 20260320(第2期上)}）。若日期表里
+     * D 的多数票支持的是<b>另一个</b>期号（比如多数源都说 20260320 = 第8期），
+     * 那这条就不能确定以日期为准还是以期号为准 ⇒ 返回 true，调用方跳过该源。</p>
+     *
+     * @param showKey 剧名 key
+     * @param date    名字里的日期
+     * @param part    分段
+     * @param declOrd 名字里显式声明的期号
+     * @return true = 自相矛盾，应跳过
+     */
+    public static boolean isSelfContradictoryDualNumbering(String showKey, int date, int part, int declOrd) {
+        if (TextUtils.isEmpty(showKey) || date <= 0 || declOrd <= 0) return false;
+        int top = tblTopOrdinal(showKey, date, normalizePart(part));
+        if (top < 0) {
+            // 该日期没有可信多数票 → 无法证伪，不判矛盾（宁放行、不错杀）
+            return false;
+        }
+        return top != declOrd;
+    }
 
     // ---- r121 持久化：把日期表落到磁盘，关闭 TVBox 重开复用；历史删除时经 clearDateTable 清理 ----
     private static volatile java.io.File dateTableFile;
@@ -3132,12 +3322,45 @@ public final class EpisodeNameMatcher {
             if (ver != TBL_PERSIST_VERSION) {
                 TBL_ORD_TO_DATE.clear();
                 TBL_DATE_TO_ORD.clear();
+        TBL_DATE_VOTES.clear();
+        TBL_VOTE_SEEN.clear();
                 TBL_CONFLICT.clear();
                 return;
             }
             String line;
             while ((line = r.readLine()) != null) {
                 String[] p = line.split("\t");
+                // ★ r239：票数行 V \t show \t dkey \t okey \t votes
+                if (p.length == 5 && "V".equals(p[0])) {
+                    try {
+                        String vShow = p[1];
+                        String dk = p[2];
+                        String ok = p[3];
+                        double votes = Double.parseDouble(p[4]);
+                        int dbar = dk.indexOf('|');
+                        int obar = ok.indexOf('|');
+                        if (dbar < 0 || obar < 0 || votes <= 0d) continue;
+                        int vDate = Integer.parseInt(dk.substring(1, dbar));
+                        int vPart = Integer.parseInt(dk.substring(dbar + 1));
+                        // 直接写票数表（载入路径不走 tblVote 的"源+集"去重：
+                        // 落盘时已按源去重过，重复调用 tblVote 反而会被 seen 集合拦掉）
+                        Map<String, Map<String, Double>> byDate = TBL_DATE_VOTES.get(vShow);
+                        if (byDate == null) {
+                            byDate = new java.util.concurrent.ConcurrentHashMap<>();
+                            TBL_DATE_VOTES.put(vShow, byDate);
+                        }
+                        String vdk = tblDateKey(vDate, vPart);
+                        Map<String, Double> byOrd = byDate.get(vdk);
+                        if (byOrd == null) {
+                            byOrd = new java.util.concurrent.ConcurrentHashMap<>();
+                            byDate.put(vdk, byOrd);
+                        }
+                        byOrd.put(ok, votes);
+                    } catch (Exception ex) {
+                        continue;
+                    }
+                    continue;
+                }
                 if (p.length != 3) continue;
                 String show = p[0];
                 String k = p[1];
@@ -3227,6 +3450,7 @@ public final class EpisodeNameMatcher {
             w = new java.io.BufferedWriter(new java.io.OutputStreamWriter(
                     new java.io.FileOutputStream(dateTableFile), "UTF-8"));
             w.write("#TBL\t" + TBL_PERSIST_VERSION + "\n");
+            // 单值表：show \t key \t date
             for (Map.Entry<String, Map<String, Integer>> e : TBL_ORD_TO_DATE.entrySet()) {
                 for (Map.Entry<String, Integer> kv : e.getValue().entrySet()) {
                     w.write(e.getKey());
@@ -3235,6 +3459,22 @@ public final class EpisodeNameMatcher {
                     w.write('\t');
                     w.write(String.valueOf(kv.getValue()));
                     w.write('\n');
+                }
+            }
+            // ★ r239：票数表：V \t show \t dkey \t okey \t votes
+            for (Map.Entry<String, Map<String, Map<String, Double>>> se : TBL_DATE_VOTES.entrySet()) {
+                for (Map.Entry<String, Map<String, Double>> de : se.getValue().entrySet()) {
+                    for (Map.Entry<String, Double> oe : de.getValue().entrySet()) {
+                        w.write("V\t");
+                        w.write(se.getKey());
+                        w.write('\t');
+                        w.write(de.getKey());
+                        w.write('\t');
+                        w.write(oe.getKey());
+                        w.write('\t');
+                        w.write(String.valueOf(oe.getValue() == null ? 0d : oe.getValue()));
+                        w.write('\n');
+                    }
                 }
             }
         } catch (Throwable ignored) {
@@ -3375,6 +3615,9 @@ public final class EpisodeNameMatcher {
         String key = showKey.trim();
         TBL_ORD_TO_DATE.remove(key);
         TBL_DATE_TO_ORD.remove(key);
+        // ★ r239：票数表与去重集合一并清理，避免删除历史后又被票数"复活"
+        TBL_DATE_VOTES.remove(key);
+        TBL_VOTE_SEEN.remove(key);
         String prefix = key + "#";
         java.util.Iterator<String> it = TBL_CONFLICT.iterator();
         while (it.hasNext()) {
@@ -3636,6 +3879,25 @@ public final class EpisodeNameMatcher {
         }
     }
 
+    /**
+     * ★ r239：带「来源」的 tblPut —— 在写入单值表的同时投一票（按 源+集 去重）。
+     *
+     * <p>票数表与单值表<b>并行</b>维护：单值表保持 r128/r140 的 STRONG/WEAK 与
+     * 「同级矛盾双向作废」语义不变（老路径零风险），票数表只作为**额外的一层仲裁**：
+     * 当一个错源把既有正确映射作废时，多数票仍能把它捞回来。
+     * 查询侧优先读票数表（见 {@link #lookupOrdinalOfDate(String, int, int)}）。</p>
+     *
+     * @param srcKey 证据来源（源 key），用于「同一源同一条目只计一票」
+     * @param name   条目名（去重第二维）
+     */
+    private static void tblPutVoted(String showKey, int ord, int date, int part, boolean strong,
+                                    int pos, String srcKey, String name) {
+        // 先投票（去重），再走原有单值表逻辑
+        int votePart = pos > 0 ? (POS_BASE + pos) : normalizePart(part);
+        tblVote(showKey, date, votePart, ord, srcKey, name);
+        tblPut(showKey, ord, date, part, strong, pos);
+    }
+
     /** r128：清掉某剧的全部证据级别标注（内存）。 */
     private static void clearGradeForShow(String showKey) {
         if (TextUtils.isEmpty(showKey)) return;
@@ -3682,6 +3944,10 @@ public final class EpisodeNameMatcher {
     public static int lookupOrdinalOfDate(String showKey, int date, int part) {
         if (TextUtils.isEmpty(showKey) || date <= 0) return -1;
         ensureDateTables();   // r216：惰性载入
+        // ★ r239：先看票数表 —— 多数源一致的映射优先于单值表
+        //   （单值表会被一个错源"强 vs 强双向作废"毁掉，票数表能把它捞回来）。
+        int voted = tblTopOrdinal(showKey, date, normalizePart(part));
+        if (voted >= 0) return voted;
         Map<String, Integer> dm = TBL_DATE_TO_ORD.get(showKey.trim());
         if (dm == null) return -1;
         Integer v = dm.get(tblDateKey(date, normalizePart(part)));
@@ -3810,6 +4076,8 @@ public final class EpisodeNameMatcher {
         ensureDateTables();   // r216：先载入再清，才能把"清空"落盘
         TBL_ORD_TO_DATE.clear();
         TBL_DATE_TO_ORD.clear();
+        TBL_DATE_VOTES.clear();
+        TBL_VOTE_SEEN.clear();
         TBL_CONFLICT.clear();
         TBL_BUILT_SIG.clear();
         KNOWN_LISTS.clear();
@@ -4208,6 +4476,21 @@ public final class EpisodeNameMatcher {
      */
     public static void learnCrossDomainFact(String showKey, String currentName, String matchedName,
                                             List<String> sourceNames, List<String> targetNames) {
+        learnCrossDomainFact(showKey, currentName, matchedName, sourceNames, targetNames, null, null);
+    }
+
+    /**
+     * ★ r239：带<b>证据来源</b>的重载 —— 在原有「强证据写单值表」之外，额外投一票。
+     *
+     * <p>为什么要来源：票数按「源+集」去重累加，同一源把同一集重复解析 N 次只算 1 票，
+     * 否则反复切源会凭空刷票、把错映射顶成多数。</p>
+     *
+     * @param srcKey     证据来源（源 key），可为 null（不去重）
+     * @param curEpName  当前条目名（用于票数去重的第二维；null 则用 currentName）
+     */
+    public static void learnCrossDomainFact(String showKey, String currentName, String matchedName,
+                                            List<String> sourceNames, List<String> targetNames,
+                                            String srcKey, String curEpName) {
         if (TextUtils.isEmpty(showKey) || TextUtils.isEmpty(currentName) || TextUtils.isEmpty(matchedName)) {
             return;
         }
@@ -4216,10 +4499,11 @@ public final class EpisodeNameMatcher {
         int tgtDate = dateOf(matchedName);
         int tgtOrd = leadingOrdinalOf(matchedName);
         int part = extractPart(matchedName);
+        String voteName = TextUtils.isEmpty(curEpName) ? currentName : curEpName;
         // 方向一：旧源给日期、新源给期号
         if (curDate > 0 && curOrd <= 0 && tgtOrd > 0 && tgtOrd < 1000) {
             if (rankConsistent(tgtOrd, matchedName, sourceNames, targetNames)) {
-                tblPut(showKey.trim(), tgtOrd, curDate, part, true);
+                tblPutVoted(showKey.trim(), tgtOrd, curDate, part, true, 0, srcKey, voteName);
             }
             return;
         }
@@ -4227,7 +4511,7 @@ public final class EpisodeNameMatcher {
         // 守卫要在**目标列表**里查命中项的序，故传 matchedName（不是 currentName）
         if (curOrd > 0 && curOrd < 1000 && curDate <= 0 && tgtDate > 0) {
             if (rankConsistent(curOrd, matchedName, sourceNames, targetNames)) {
-                tblPut(showKey.trim(), curOrd, tgtDate, part, true);
+                tblPutVoted(showKey.trim(), curOrd, tgtDate, part, true, 0, srcKey, voteName);
             }
             return;
         }
