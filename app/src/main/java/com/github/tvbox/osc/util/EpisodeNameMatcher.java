@@ -5802,6 +5802,272 @@ long expected = dayNumberOf(firstDate) + period * (ordinal - 1);
         return ord > 0 ? ord : 0;
     }
 
+    // ==================== ★ r239：同日「分P标签」等价判定 ====================
+    //
+    // 现场（0101 日志，喜人奇妙夜3）：
+    //   旧源 169728：20261219下（当天正片只有这一条，另一个 20261219下纯享版 是衍生）
+    //   新源 100808：第20261219期（当天正片也只有这一条）
+    //   两边说的是同一集，5 个镜像站却被 alignNoEpisode 全拒。
+    //
+    // 根因：normalizePart 把"无分段"语义上等同"上"，于是「第20261219期」≡"上"、
+    //   「20261219下」≡"下"，同域比分段不等 ⇒ sameEpisode=false ⇒ partConflict=true。
+    //
+    // 用户口径（情况1）：某一天的「上/下/中」只是该期的标签时，等价于另一侧同日无标记条目，
+    //   进度位置含义相同 ⇒ 可直接 1:1 搬运。
+    //   变体：旧源同日 2 条（上、下），新源同日也 2 条（一条显式"上"、一条无标记）
+    //   ⇒ 那条无标记的应视为缺的"下"（组内第 2 位），需能与旧源"下"互切，反向亦然。
+    //
+    // 情况2（真分段 ↔ 整期完整版，进度需按各段时长偏移）不在本函数口径内：
+    //   两侧同日正片条数不同且都 ≥2 时一律返回 false，仍走原有严格判定。
+
+    /** ★ r239：同日正片条数统计口径与落点层保持一致（{@link #findIndexByDate}），排除纯享/花絮等衍生条目。 */
+    private static boolean isSameDateMainEntry(String name) {
+        return !TextUtils.isEmpty(name) && dateOf(name) > 0 && !isNonMainFeature(name);
+    }
+
+    /** ★ r239：某侧列表里与 {@code name} 同日（且同为正片口径）的条目名。 */
+    private static java.util.List<String> sameDateMainSiblings(String name, List<String> names) {
+        java.util.List<String> out = new java.util.ArrayList<>();
+        if (names == null || names.isEmpty()) {
+            return out;
+        }
+        int d = dateOf(name);
+        for (String n : names) {
+            if (d > 0 && dateOf(n) == d && isSameDateMainEntry(n)) {
+                out.add(n);
+            }
+        }
+        return out;
+    }
+
+    /**
+     * ★ r239：条目在「同日正片组」里的有效位置（1 起）。{@link #dayPositionOf} 的等价版，
+     * 区别在于 <b>k==1 时位置恒为 1</b>：单条日期的上/下只是标签，不代表"第 2 段"。
+     *
+     * <p>显式分段：上(前) = 1、中 = k≥3 时 2 / k==2 时 2、下(后) = k≥3 时 3 / k==2 时 2。</p>
+     * <p>无显式分段：{@link #PART_NONE} 优先占"缺失位置"（组内没被显式分段占掉的那个位置），
+     * 只有唯一一个缺失位时才可确定；否则退回 1（与"无分段 ≡ 上"一致）。</p>
+     *
+     * @return 位置；无法判定返回 0
+     */
+    private static int sameDateSlotOf(String name, java.util.List<String> group) {
+        int k = group.size();
+        if (k <= 0) {
+            return 0;
+        }
+        if (k == 1) {
+            return 1;
+        }
+        int part = extractPart(name);   // ★ 用原始分段，不 normalizePart
+        if (part == PART_UP) {
+            return 1;
+        }
+        if (part == PART_MIDDLE) {
+            return k >= 3 ? 2 : 0;
+        }
+        if (part == PART_DOWN) {
+            return k >= 3 ? 3 : 2;
+        }
+        // 无显式分段：先看组内已被显式分段占掉哪些位置，缺几个。
+        //   ★ 注意：同名的"自己"也必须计入占用 —— 反向形态（旧源 上+无标记、新源 上+下）
+        //   里两边名字可能相同（如 第20270102期上），跳过同名会把"上"算漏，
+        //   于是无标记那条看到两处空位而退回 1，与旧源"下"对不上。
+        boolean[] used = new boolean[k + 2];
+        for (String n : group) {
+            int p = extractPart(n);
+            int slot = 0;
+            if (p == PART_UP) {
+                slot = 1;
+            } else if (p == PART_MIDDLE) {
+                slot = k >= 3 ? 2 : 0;
+            } else if (p == PART_DOWN) {
+                slot = k >= 3 ? 3 : 2;
+            }
+            if (slot > 0 && slot <= k) {
+                used[slot] = true;
+            }
+        }
+        int missing = 0;
+        int missingCount = 0;
+        for (int p = 1; p <= k; p++) {
+            if (!used[p]) {
+                missing = p;
+                missingCount++;
+            }
+        }
+        if (missingCount == 1) {
+            return missing;      // 组内只有一个空位 ⇒ 这条无标记的正是它（用户口径的"缺下"）
+        }
+        return 1;                // 多义或全空 ⇒ 按"无分段 ≡ 上"保守处理
+    }
+
+    /**
+     * ★ r239：两侧条目是否因「同日分P标签」而等价（情况1）。
+     *
+     * <p>入参需要各自所在源的同日正片组（{@link #sameDateMainSiblings} 的结果）。
+     * 满足以下任一即返回 true：</p>
+     * <ul>
+     *   <li>任一侧同日正片只有 1 条，且另一侧也是同日正片 ⇒ 上/下/中只是该期标签；</li>
+     *   <li>两侧同日正片条数相同（≥2），且按 {@link #sameDateSlotOf} 算出的组内位置相同
+     *       ⇒ 覆盖「旧上/下 ↔ 新上/无标记」与反向。</li>
+     * </ul>
+     * <p>条数不同且都 ≥2（如一侧上/下两段、另一侧整期一条）属情况2，返回 false。</p>
+     */
+    public static boolean sameEpisodeByDayGroup(String a, String b,
+                                                List<String> aList, List<String> bList) {
+        if (TextUtils.isEmpty(a) || TextUtils.isEmpty(b)) {
+            return false;
+        }
+        int da = dateOf(a);
+        int db = dateOf(b);
+        if (da <= 0 || da != db) {
+            return false;                 // 必须同日；跨日/无日期一律不认
+        }
+        if (!isSameDateMainEntry(a) || !isSameDateMainEntry(b)) {
+            return false;                 // 衍生内容（纯享/花絮/特辑）不走这条口径
+        }
+        java.util.List<String> ga = new java.util.ArrayList<>(sameDateMainSiblings(a, aList));
+        java.util.List<String> gb = new java.util.ArrayList<>(sameDateMainSiblings(b, bList));
+        if (ga.isEmpty()) {
+            ga.add(a);
+        }
+        if (gb.isEmpty()) {
+            gb.add(b);
+        }
+        int ka = ga.size();
+        int kb = gb.size();
+        // ★ r239 判定顺序（用户 0102 逐条确认）：
+        //   ① 两侧都带**显式分段** ⇒ 只比分段是否一致，**不看条数/组结构**。
+        //      旧源只有 `上`、新源有 `上`+`下` ⇒ pa==pb ⇒ true（落到新源的「上」），
+        //      与既有 score()/findIndex 行为一致；`上 vs 下` 分段不同 ⇒ false。
+        //   ② 否则（至少一侧无标记）⇒ 无标记那条是"整期"，另一侧的上下才是该期标签；
+        //      且须与③区分：一侧无标记只 1 条、另一侧 上+下 两段 ⇒ 情况1，true。
+        //   ③ 两侧都无标记且条数不同（都 ≥2）⇒ 整期 vs 分段，需按时长偏移，本轮不做，false。
+        int pa = extractPart(a);
+        int pb = extractPart(b);
+        if (pa != PART_NONE && pb != PART_NONE) {
+            return pa == pb;
+        }
+        if (ka == 1 || kb == 1) {
+            // 走到这里说明**至少一侧是无标记**（两侧都带显式分段的情况已被上面分支 return）。
+            //   无标记条目本身就是"整期" ⇒ 情况1：另一侧的上/下只是该期的标签，等价。
+            //   注意：**不是**「短侧缺段就拒绝」——
+            //     旧源只有 `上`、新源有 `上`+`下` 时，两侧都带显式分段且 pa==pb，
+            //     已在上面的「只比分段」分支返回 true（落到新源的「上」）；
+            //     只有 `上` vs `下` 这种**分段不同**才会 false。
+            boolean aBlank = extractPart(a) == PART_NONE;
+            boolean bBlank = extractPart(b) == PART_NONE;
+            return aBlank || bBlank;
+        }
+        if (ka != kb) {
+            return false;                 // 情况2：真分段 ↔ 整期，进度需偏移，不在本轮口径
+        }
+        int sa = sameDateSlotOfInGroup(a, ga);
+        int sb = sameDateSlotOfInGroup(b, gb);
+        return sa > 0 && sa == sb;
+    }
+
+    /**
+     * ★ r239：条目在组内的<b>有效位置</b>，同样处理「无标记补缺位」，但用<b>集合</b>语义
+     * 而不是按名字判断占用——因为两侧可能都有完全同名的条目（如都叫 {@code 第20270102期上}），
+     * 按"名字==自己就跳过"会把对方的占用算到不同组里，导致反向形态对不上。
+     *
+     * <p>做法：先把组内所有<b>显式</b>分段（上/中/下）占的位置都打上标记（未被占的位置记 0）；
+     * 再把「无标记」条目依次填进剩余空位；最后看 {@code name} 落到的位置。</p>
+     *
+     * @return 位置（1 起）；无法判定返回 0
+     */
+    private static int sameDateSlotOfInGroup(String name, java.util.List<String> group) {
+        int k = group.size();
+        if (k <= 0) {
+            return 0;
+        }
+        if (k == 1) {
+            return 1;
+        }
+        int[] slotOf = new int[k];               // 每个条目 → 位置，0 表示暂未定
+        boolean[] used = new boolean[k + 2];
+        java.util.List<Integer> blanks = new java.util.ArrayList<>();
+        for (int i = 0; i < k; i++) {
+            String n = group.get(i);
+            int p = extractPart(n);
+            int slot = 0;
+            if (p == PART_UP) {
+                slot = 1;
+            } else if (p == PART_MIDDLE) {
+                slot = k >= 3 ? 2 : 0;
+            } else if (p == PART_DOWN) {
+                slot = k >= 3 ? 3 : 2;
+            }
+            if (slot > 0 && slot <= k && !used[slot]) {
+                used[slot] = true;
+                slotOf[i] = slot;
+                continue;                        // ★ 已定位置，不能落进 blanks 被空位覆盖
+            } else if (slot > 0 && slot <= k) {
+                slotOf[i] = slot;                // 重复标记（异常数据）按声明位置
+                continue;
+            } else {
+                blanks.add(i);
+            }
+        }
+        // 无标记条目填剩余空位；只有唯一空位时可确定，否则按「无分段 ≡ 上」保守取 1
+        int missing = 0;
+        int missingCount = 0;
+        for (int p = 1; p <= k; p++) {
+            if (!used[p]) {
+                missing = p;
+                missingCount++;
+            }
+        }
+        for (int i : blanks) {
+            slotOf[i] = (missingCount == 1) ? missing : 1;
+        }
+        int self = group.indexOf(name);
+        if (self < 0) {
+            return sameDateSlotOf(name, group);
+        }
+        return slotOf[self];
+    }
+
+    /**
+     * ★ r239：{@link #sameEpisodeByDayGroup(String, String, List, List)} 的简化版，
+     * 只有当前这一侧有列表上下文（例如只有新源列表在手、没有旧源列表快照）。
+     * 此时仅使用「有列表的一侧」的条数信息：
+     * <ul>
+     *   <li>该侧同日正片只有 1 条 ⇒ 等价（情况1）；</li>
+     *   <li>该侧同日正片 ≥2 条 ⇒ 改用该组的位置与"另一侧"比；另一侧组大小未知时
+     *       只有"另一侧也是该日唯一的正片写法"才等价，故此处保守返回 false。</li>
+     * </ul>
+     */
+    public static boolean sameEpisodeByDayGroupOneSide(String a, String b, List<String> knownList) {
+        if (TextUtils.isEmpty(a) || TextUtils.isEmpty(b)) {
+            return false;
+        }
+        int da = dateOf(a);
+        int db = dateOf(b);
+        if (da <= 0 || da != db) {
+            return false;
+        }
+        if (!isSameDateMainEntry(a) || !isSameDateMainEntry(b)) {
+            return false;
+        }
+        // ★ r239 修正：两侧都带显式分段时不看条数，直接按分段是否一致判。
+        //   旧源只有"上"、新源只有"下"时两侧当天都仅 1 条，旧实现会误放行；
+        //   但上/下是**真分段**，内容不重叠，必须拒绝。
+        int pa = extractPart(a);
+        int pb = extractPart(b);
+        if (pa != PART_NONE && pb != PART_NONE) {
+            return pa == pb;
+        }
+        // 至少一侧无标记：无标记 = 整期，另一侧的上/下才是标签。
+        // 已知列表里该日正片只有 1 条才等价（多条时无法判断补位，保守拒绝）。
+        java.util.List<String> g = sameDateMainSiblings(a, knownList);
+        if (g.isEmpty()) {
+            g = sameDateMainSiblings(b, knownList);
+        }
+        return !g.isEmpty() && g.size() == 1;
+    }
+
     /**
      * 列表级查找：在当前集与新源列表中定位匹配项。
      *

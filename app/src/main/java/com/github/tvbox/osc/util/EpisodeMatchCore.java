@@ -59,6 +59,38 @@ public final class EpisodeMatchCore {
         int matchedIndex = EpisodeNameMatcher.findIndex(currentName, targetNames);
         if (matchedIndex >= 0) return matchedIndex;
 
+        // ---------- 第1.01层 ★ r239：同日分P标签等价落位 ----------
+        // 现场（0101 日志 喜人奇妙夜3）：旧源 20261219下 → 新源 第20261219期。
+        //   findIndex 因 normalizePart 把"无分段"当"上"而返回 -1，随后层层兜底
+        //   最终 -1 → alignNoEpisode 拒源；实际两边说的是同一集。
+        //   仅当目标当日正片**唯一**时才落位；多条时交给后面的同日组/锚点层，
+        //   宁可不切也不错切（情况2 真分段 ↔ 整期不在本轮口径）。
+        if (!TextUtils.isEmpty(currentName)
+                && EpisodeNameMatcher.dateOf(currentName) > 0
+                && !EpisodeNameMatcher.isNonMainEntryName(currentName)) {
+            int sameDateIdx = -1;
+            int sameDateCount = 0;
+            int curDate = EpisodeNameMatcher.dateOf(currentName);
+            if (targetNames != null) {
+                for (int i = 0; i < targetNames.size(); i++) {
+                    String tn = targetNames.get(i);
+                    if (EpisodeNameMatcher.dateOf(tn) == curDate
+                            && !EpisodeNameMatcher.isNonMainFeature(tn)) {
+                        sameDateCount++;
+                        sameDateIdx = i;
+                    }
+                }
+            }
+            if (sameDateCount == 1) {
+                if (EpisodeNameMatcher.sameEpisodeByDayGroup(currentName,
+                        targetNames.get(sameDateIdx), playNames, targetNames)) {
+                    LOG.sw("[FB] dayGroupEquiv date=" + curDate + " ep=" + currentName
+                            + " -> idx=" + sameDateIdx + " tgt=" + targetNames.get(sameDateIdx));
+                    return sameDateIdx;
+                }
+            }
+        }
+
         // ---------- 第1.05层：当前集名自带播出日期 → 混合锚点 → 目标纯期号落位（r114）----------
         if (!anchors.nonMain && !TextUtils.isEmpty(anchors.nameDate) && anchors.nameAnchorOrd > 0) {
             String anchorShow = TextUtils.isEmpty(anchorTitle) ? showName : anchorTitle;

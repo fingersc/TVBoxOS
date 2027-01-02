@@ -1841,6 +1841,17 @@ public class DetailActivity extends BaseActivity {
                         }
                         boolean positionTrusted = EpisodeNameMatcher.positionTrustedAcrossDomain(
                                 expectedName, currentEpisode.name);
+                        // ★ r239：同日「分P标签」等价（情况1）时，位置语义相同 ⇒ 进度可 1:1 搬运。
+                        //   例：旧源 20261219下、新源 第20261219期（当天都只有一期）；
+                        //   或旧源 上/下 两条、新源 上 + 无标记 两条（无标记视为缺的下）。
+                        //   不加这一句，positionTrusted=false 会让 migratePlaybackTimeFromOldSource
+                        //   以 untrustedPos 跳过迁移 —— 切过去了但进度从头开始。
+                        if (!positionTrusted && sameDayGroupEquivalent(
+                                expectedName, currentEpisode.name)) {
+                            positionTrusted = true;
+                            LOG.sw("[FB] positionTrustedByDayGroup expected=" + expectedName
+                                    + " actual=" + currentEpisode.name);
+                        }
 
                         // ★★ v99-r76：该源到底有没有「当前正在看的那一集」？
                         //   口径（用户定稿）：**日期对不上就不是同一集** ⇒ 不该在这个源上就近猜一集播放。
@@ -1958,9 +1969,18 @@ public class DetailActivity extends BaseActivity {
                         // ★ r166：上/下 分P守卫——即使名字级判定误判同集，只要与「切源前实际在播集」
                         //   的上/下 冲突（如把『一公挑战赛（下）』按位置落成『…（上）』），就判为不同集，
                         //   拒绝按位置误落（1724 披荆斩棘2026 日志）。空锚/两侧无分P标记时不影响。
+                        //   ★ r239：先给「同日分P标签等价」让路 —— 单侧有标记、另一侧无标记，
+                        //   但两边是同一集的不同写法时（情况1），这不是冲突。
                         boolean partConflict = fallbackResult
                                 && !TextUtils.isEmpty(detailFallbackAnchorEpisode)
                                 && episodePartConflicts(detailFallbackAnchorEpisode, currentEpisode.name);
+                        if (partConflict && sameDayGroupEquivalent(
+                                detailFallbackAnchorEpisode, currentEpisode.name)) {
+                            partConflict = false;
+                            LOG.sw("[FB] partEquiv source=" + sourceKey + " id=" + vodId
+                                    + " anchor=" + detailFallbackAnchorEpisode
+                                    + " actual=" + currentEpisode.name);
+                        }
                         // ★ r218：补一道已知绕过口 —— expectedName 为空时旧判据整体失效
                         //   （`!TextUtils.isEmpty(expectedName) && ...` 短路为 false）。此时若
                         //   restoreDetailFallbackEpisode() 已经判定「本线路没有内容级匹配」，
@@ -3652,6 +3672,12 @@ public class DetailActivity extends BaseActivity {
         if (idx >= 0 && idx < names.size()) {
             return TextUtils.equals(names.get(idx), currentName);
         }
+        // ★ r239：定位器无解但有列表上下文时，再试「同日分P标签等价」（情况1）：
+        //   旧源 20261219下 ↔ 新源 第20261219期；或旧源 上/下 ↔ 新源 上 + 无标记。
+        if (sameDayGroupEquivalent(expectedName, currentName, names)) {
+            LOG.sw("[FB] confirmByDayGroup expected=" + expectedName + " actual=" + currentName);
+            return true;
+        }
         return EpisodeNameMatcher.isSameEpisodeStrict(expectedName, currentName);
     }
 
@@ -4996,6 +5022,35 @@ public class DetailActivity extends BaseActivity {
             return true;
         }
         return false;
+    }
+
+    /**
+     * ★ r239：两侧是否因「同日分P标签」而等价（情况1）——单侧有上/下标记、另一侧无标记，
+     * 或「上 + 无标记」组里的无标记那条对上旧源的「下」。
+     *
+     * <p>需要两侧各自的同日正片组才能判：新源列表取当前播放线路，
+     * 旧源列表优先用切源前的快照 {@link #detailFallbackSourceNames}；拿不到快照时
+     * 退回 {@link EpisodeNameMatcher#sameEpisodeByDayGroupOneSide}（只看已知一侧的条数）。</p>
+     */
+    private boolean sameDayGroupEquivalent(String a, String b) {
+        if (TextUtils.isEmpty(a) || TextUtils.isEmpty(b)) {
+            return false;
+        }
+        List<VodInfo.VodSeries> playing = getPlayingSeriesList();
+        List<String> newNames = playing == null ? null : seriesNames(playing);
+        return sameDayGroupEquivalent(a, b, newNames);
+    }
+
+    /** ★ r239：同上，但由调用方显式给出「新源列表」（static 场景，如 confirmSameEpisodeInList）。 */
+    private static boolean sameDayGroupEquivalent(String a, String b, List<String> newNames) {
+        if (TextUtils.isEmpty(a) || TextUtils.isEmpty(b)) {
+            return false;
+        }
+        List<String> oldNames = detailFallbackSourceNames;
+        if (oldNames != null && !oldNames.isEmpty()) {
+            return EpisodeNameMatcher.sameEpisodeByDayGroup(a, b, oldNames, newNames);
+        }
+        return EpisodeNameMatcher.sameEpisodeByDayGroupOneSide(a, b, newNames);
     }
 
     /**
