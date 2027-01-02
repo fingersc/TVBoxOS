@@ -3692,6 +3692,14 @@ public class DetailActivity extends BaseActivity {
         if (TextUtils.isEmpty(expectedName)) {
             return false;
         }
+        // ★ r239：先构建目标源集名列表（跨轴守卫与后面的判据都要用）。
+        List<String> names = null;
+        if (list != null && !list.isEmpty()) {
+            names = new java.util.ArrayList<>(list.size());
+            for (VodInfo.VodSeries s : list) {
+                names.add(s == null || s.name == null ? "" : s.name);
+            }
+        }
         // ★ r218：跨轴（日期式 expected → 纯期号式 current）且 expected 带内容词 ⇒ 判不可信。
         //
         //   必须放在 findIndex **之前**：下面那句 `equals(names.get(idx), currentName)` 是「自证」——
@@ -3699,15 +3707,35 @@ public class DetailActivity extends BaseActivity {
         //   于是定位器整体偏移（期号↔日期互译差一期）时它<b>必然成立</b>，守卫形同虚设。
         //   实测 1113：expected=第20260427期十亿吨跑男的料 被落成 第2期（应为 20260501 那一期）。
         if (!EpisodeNameMatcher.isCrossAxisMappingTrusted(expectedName, currentName)) {
-            LOG.sw("[FB] crossAxisReject expected=" + expectedName + " actual=" + currentName);
-            return false;
+            // ★ r239（0102-1702 日志）：跨轴守卫会误杀「日期式带内容标题」的正片。
+            //   实测：
+            //     expected=第 7 集 20260815第1期：初舞台（上）  current=第1期：初舞台（上）
+            //     score=80、sameEpisode=true —— 逻辑上就是同一集
+            //   但 nonOrdinalCjkLength(expected)=3（「初舞台」三字不算结构字），
+            //   门槛 CROSS_AXIS_CONTENT_MIN=3 且用 `<` ⇒ 3<3 为假 ⇒ 判不可信 ⇒ 拒源。
+            //
+            //   用户选定方案 C：**独立判据优先于跨轴守卫**。
+            //   r218 设这道守卫，是怕「定位器给出的 index 自证」——即 findIndex 指向谁就认谁。
+            //   下面的判据都不依赖定位器：
+            //     · sameEpisode：按双维轴（日期/期号）独立比对，含次期号对齐（secondaryOrdinal）；
+            //     · sameEpisodeByDayGroupOneSide：按「同日 + 分段/整期」独立判。
+            //   任一成立即放行；否则维持原拒绝行为。
+            boolean trustedByIndependentJudge = !TextUtils.isEmpty(currentName)
+                    && (EpisodeNameMatcher.sameEpisode(expectedName, currentName)
+                        || EpisodeNameMatcher.sameEpisodeByDayGroupOneSide(
+                                expectedName, currentName, names));
+            if (trustedByIndependentJudge) {
+                LOG.sw("[FB] crossAxisBypass expected=" + expectedName
+                        + " actual=" + currentName);
+                // 独立判据已确认同集 ⇒ 直接放行，不再让后续定位器结论推翻它。
+                return true;
+            } else {
+                LOG.sw("[FB] crossAxisReject expected=" + expectedName + " actual=" + currentName);
+                return false;
+            }
         }
-        if (list == null || list.isEmpty()) {
+        if (names == null || names.isEmpty()) {
             return EpisodeNameMatcher.isSameEpisodeStrict(expectedName, currentName);
-        }
-        List<String> names = new java.util.ArrayList<>(list.size());
-        for (VodInfo.VodSeries s : list) {
-            names.add(s == null || s.name == null ? "" : s.name);
         }
         int idx = EpisodeNameMatcher.findIndex(expectedName, names);
         if (idx >= 0 && idx < names.size() && TextUtils.equals(names.get(idx), currentName)) {
@@ -3733,6 +3761,11 @@ public class DetailActivity extends BaseActivity {
             return true;
         }
         if (idx >= 0 && idx < names.size()) {
+            // ★ r239（方案C）：跨轴守卫那边已经用**独立判据**（sameEpisode / 同日组）
+            //   确认过是同一集，这里不能再让"定位器给出的 idx 名字不等"把结论推翻。
+            if (EpisodeNameMatcher.sameEpisode(expectedName, currentName)) {
+                return true;
+            }
             return false;      // 定位器有结论且与 currentName 不同名、也不构成同日等价 ⇒ 不同集
         }
         // 定位器无解：再试同日组等价（覆盖 currentName 不带日期的写法），最后退回严格判定

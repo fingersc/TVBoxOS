@@ -945,15 +945,21 @@ public final class EpisodeNameMatcher {
      *
      * <p>供 {@code DetailActivity} 判断双编号条目（{@code 第 143 集 20260320(第2期上)}）
      * 真正参与「日期↔期号」对应的是括号里的期号，而不是最前面的集号。</p>
+     *
+     * <p><b>只认「第N期」</b>（节目期号）：{@code 第N集/话} 是总集序号，不是节目期号。
+     * 若把它也算进来，{@code 第 7 集 20260815第1期：初舞台（上）} 的次期号会是 7，
+     * 与目标源 {@code 第7期上} 匹配（score=80、sameEpisode=true），
+     * 把本应落到 {@code 第1期：初舞台（上）} 的切源错落到「第7期上」
+     * （0102-1702 日志实测，用户报告的「问题2」）。</p>
      */
     public static int secondaryOrdinal(String name, int primary) {
         if (TextUtils.isEmpty(name)) {
             return -1;
         }
         try {
-            // 只认 1~3 位，排除「第20260320期」这种日期包裹式（8 位）
+            // 只认「第N期」（节目期号），且只认 1~3 位（排除「第20260320期」这种日期包裹式 8 位）
             java.util.regex.Matcher m =
-                    java.util.regex.Pattern.compile("第\\s*(\\d{1,3})\\s*[期集话]").matcher(name);
+                    java.util.regex.Pattern.compile("第\\s*(\\d{1,3})\\s*期").matcher(name);
             while (m.find()) {
                 int v;
                 try {
