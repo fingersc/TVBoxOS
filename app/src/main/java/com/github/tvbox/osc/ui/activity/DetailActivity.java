@@ -7986,6 +7986,19 @@ public class DetailActivity extends BaseActivity {
             } else {
                 EpisodeNameMatcher.buildDateTableForVod(showKey, all);
             }
+            // ★ r239（方案B）：注册本剧每条线路的集名，供「剧内频率」判定
+            //   「某个栏目词是否在多个不同编号下反复出现」——反复出现 ⇒ 栏目 ⇒ 衍生；
+            //   只出现 1~2 次 ⇒ 内容标题 ⇒ 正片。这样不再依赖枚举具体栏目名。
+            //   必须在这里（列表已就绪、切源匹配之前）注册，否则判定会回落到旧行为。
+            try {
+                for (int i = 0; i < all.size(); i++) {
+                    java.util.List<String> one = all.get(i);
+                    if (one == null || one.isEmpty()) continue;
+                    // 用「剧名#线路」作 key 不影响频率统计（统计按剧聚合，见 registerShowList）
+                    EpisodeNameMatcher.registerShowList(showKey, one);
+                }
+            } catch (Throwable ignored) {
+            }
             markDateTablesBuilt(showKey);
             com.github.tvbox.osc.util.PerfTrace.end("detail.ensureDateTablesBuilt.build");
             // ★ r125 诊断：每部剧仅首帧 dump 一次，输出各线路完整集名 + 建表后 o0..o8 映射，

@@ -2929,6 +2929,18 @@ public class PlayFragment extends BaseLazyFragment {
                 all.add(seriesNames(l));
             }
             EpisodeNameMatcher.buildDateTableForVod(showKey, all);
+            // ★ r239（方案B）：注册本剧每条线路的集名，供「剧内频率」判定
+            //   「某个栏目词是否在多个不同编号下反复出现」——反复出现 ⇒ 栏目 ⇒ 衍生；
+            //   只出现 1~2 次 ⇒ 内容标题 ⇒ 正片。与 DetailActivity.ensureDateTablesBuilt()
+            //   保持同一套接入口径（两入口必须一致，否则播放页内切集的同集确认会漂移）。
+            try {
+                for (int i = 0; i < all.size(); i++) {
+                    java.util.List<String> one = all.get(i);
+                    if (one == null || one.isEmpty()) continue;
+                    EpisodeNameMatcher.registerShowList(showKey, one);
+                }
+            } catch (Throwable ignored) {
+            }
             dateTableBuiltVod = mVodInfo;
             dateTableBuiltShow = showKey;
             dateTableBuiltSignature = sig;

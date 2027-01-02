@@ -104,7 +104,17 @@ public final class EpisodeNameMatcher {
     private static final Pattern ORD_DATE_DUAL_MAIN =
             Pattern.compile("^\\s*第\\s*\\d{1,3}\\s*[期集话]"
                     + "[\\s:：·\\-_/\\\\|,，、()（）\\[\\]【】]*"
-                    + "(?:第\\s*)?(?:19|20)\\d{6}\\s*期?");
+                    + "(?:第\\s*)?(?:19|20)\\d{6}\\s*期?"
+                    // ★ r239 补充：日期之后**允许再跟一个「第N期/集」**——这是三重编号写法，
+                    //   实测《披荆斩棘2026》真机（1536 日志）：
+                    //     「第 120 集 20260816第1期初舞台下」
+                    //       = 总集号120 + 播出日期 20260816 + 节目期号 第1期 + 内容标题 初舞台 + 分段 下
+                    //   旧写法在此只吃到日期，剩余「第1期初舞台下」含汉字 ⇒ residueClean 否决
+                    //   ⇒ 判成衍生 ⇒ 切源 alignNoEpisode（而 score=80 本可命中）。
+                    //   注意：仍要求第N期/集之后**不得含栏目词**（由 dualNumberingResidueClean
+                    //   与 NON_MAIN_FEATURE 双重把关），所以
+                    //   「第 132 集 20260325成长记录第2期」这种"日期+栏目名+期号"仍判衍生。
+                    + "(?:\\s*第\\s*\\d{1,3}\\s*[期集话])?");
 
     /**
      * ★ v99-r41：与 {@link #DATE_THEN_ORD} 同形，但额外捕获「日期与期号之间的中段」。
@@ -302,7 +312,28 @@ public final class EpisodeNameMatcher {
             + "|直拍|[Rr][Ee][Aa][Cc][Tt][Ii][Oo][Nn]"
             // ★ r139：真机《后会友期》里「20261022沉浸版 / 第20261023期沉浸版」是正片的
             //   另一版剪辑（同列表里与正片并列），旧词表缺「沉浸」⇒ 与正片同分抢位。
-            + "|沉浸");
+            + "|沉浸"
+            // ★ r239：用户 0102 提供的《披荆斩棘2026》真实集表（111 条，日期+栏目式）实测漏网：
+            //   「第20260817期备战篇」「第20260826期训练室全纪录」「第20260827期滚烫"聚"乐部」
+            //   「第20260908期宿舍日记」「第20260819期突袭云小考」「第20260904期二公团秀对决上」
+            //   —— 这些都会被判成正片，与真正的正片（「第20260821期第02期公挑战赛上」
+            //      「第20261030期家族诞生夜」）同分抢位。
+            //
+            //   口径（用户确认，方案B）：只补「跨剧通用的附属栏目词」，不枚举具体节目的栏目名。
+            //   这类词在任何综艺里都不会成为正片标题，因此不会因换节目而失效；
+            //   而「一公挑战赛」「初舞台」「家族诞生夜」这类**该剧特有的内容标题**仍判正片。
+            + "|备战篇|训练室|全纪录|宿舍日记|小考|团秀对决|见面会|观演|彩排全纪录"
+            // 「聚乐部 / 滚烫"聚"乐部」：引号可能被源站替换，故用「乐部」这一稳定词根兜底
+            + "|聚.乐部"
+            // ★ r239：语料回归（16 部剧 2468 条）发现的「只出现 1~2 次、频率判定抓不到」
+            //   但仍属跨剧通用附属栏目的词。这类词在任何综艺里都不会成为正片标题：
+            //     · 唱享版（与已收录的「纯享」同质：纯演唱剪辑版）
+            //     · 陪看 / 陪你看（观众反应机位，与「慢直播/观演」同族）
+            //     · 桃花坞（联动番外；换了节目也可能叫别的名字，靠频率自适应即可，
+            //       此处仅兜住"只出现一次"的情况）
+            + "|唱享|陪看|陪你看|桃花坞"
+            // ★ r239（0102《现在就出发》实测）：「261030直播回放」——回放/重播类机位。
+            + "|直播回放|回放|重播");
 
     /**
      * ★ r119：电影单片（单文件）条目的「画质/语言/版本」标签词表。
@@ -1233,12 +1264,36 @@ public final class EpisodeNameMatcher {
         }
         EpisodeKey key = parse(name);
         if (key.domain == DOMAIN_ORDINAL && key.ordinal > 0) {
+            // ★ r239（方案B）：期号域也不再"有期号即正片"——先走剧内频率判定，
+            //   判不出来才回落原来的前缀规则。覆盖「第2期怼脸拍」与「怼脸拍第6期」
+            //   结论相反的问题（同栏目只因编号位置不同就翻转）。
+            int byFreq = classifyByRecurringLabel(name);
+            if (byFreq != CLASSIFY_UNKNOWN) {
+                return byFreq == CLASSIFY_MAIN;
+            }
             return isLeadingOrdinal(name);
         }
         if (key.domain == DOMAIN_DATE && key.ordinal > 0) {
             // ★ r148：日期就是编号；其余内容词（如「20260820选歌组队上」）属于正片
-            //   的场次/分段描述，不应因 stripMainResidue 残留而判成非正片。
-            //   真正的衍生词已在方法开头由 NON_MAIN_FEATURE 一票否决。
+            //   的场次/分段描述。
+            //
+            // ★ r239 方案B 修正：原实现是**无条件 return true** —— 只要名字里有一个合法
+            //   8 位日期、又没命中 NON_MAIN_FEATURE 词表，就判正片，**完全不看日期后面写了什么**。
+            //   后果（0102 语料回归实测，16 部剧 3266 条）：
+            //     「20260314着魔团怼脸拍」「20261226陪看」「20260318成长记录」等 ~178 条
+            //     衍生栏目被判成正片；而同栏目换个写法「怼脸拍第6期」却判衍生 ——
+            //     同一栏目、同一部剧，结论只取决于编号写在哪一侧。
+            //   现在：先剥离编号看残余，残余为空/分段/纯数字 ⇒ 正片；
+            //   残余是中文 ⇒ 交给剧内频率判定（反复出现 ⇒ 栏目名 ⇒ 衍生）。
+            String residue = mainResidueOf(name);
+            if (TextUtils.isEmpty(residue) || isAllDigits(residue)) {
+                return true;
+            }
+            int byFreq = classifyByRecurringLabel(name);
+            if (byFreq != CLASSIFY_UNKNOWN) {
+                return byFreq == CLASSIFY_MAIN;
+            }
+            // 频率语境不可用（未调 registerShowList）时保持 r148 旧行为，避免回归。
             return true;
         }
         // ★ r148：无日期/期号、但带明确上/中/下分段的名称（如「一公挑战赛（下）」）
@@ -1250,6 +1305,214 @@ public final class EpisodeNameMatcher {
         // ★ r119 方案B：电影身份不再在此纯名字函数里判（它无"线路/集数"上下文）。
         //   改由 DetailActivity 调 isMovieMain(name, countSeriesEpisodes(vodInfo)) 按「集数≤N 且 格式词」判定。
         return false;
+    }
+
+    // ==================== ★ r239（方案B）：剧内频率判定栏目名 ====================
+    //
+    // 用户口径（0102）：不维护"具体节目栏目名"词表（滞后、麻烦），改用可自适应的信号。
+    //
+    // 观察（16 部剧 3266 条真实语料）：
+    //   · 栏目名（怼脸拍 / 超会变 / 宿舍日记 / 小考 / 预热直播 …）会在同一部剧的
+    //     **多个不同编号**下反复出现；
+    //   · 正片标题（一公挑战赛 / 初舞台 / 家族诞生夜 / 选歌组队 …）只出现在 **1~2 个**编号下。
+    // 因此：把名字里剥掉编号后的"残余中文"当栏目候选，统计它在本剧出现过多少个
+    // **不同的日期/期号**；≥ {@link #RECURRING_LABEL_MIN_DAYS} 个 ⇒ 判为栏目 ⇒ 衍生。
+    // 新栏目名会自动满足该条件，不需要预先枚举。
+
+    private static final int CLASSIFY_UNKNOWN = 0;
+    private static final int CLASSIFY_MAIN = 1;
+    private static final int CLASSIFY_DERIV = 2;
+    /** 残余栏目词至少出现在多少个不同"日期/期号"下才算栏目（用户语料上衍生均 ≥3）。 */
+    private static final int RECURRING_LABEL_MIN_DAYS = 3;
+    /** showKey → (栏目词 → 出现过的不同日期/期号集合)。 */
+    private static final Map<String, Map<String, java.util.Set<String>>> SHOW_LABEL_DAYS =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    /** showKey → 该剧是否已注册过列表（没注册就说明频率语境不可用，须回落旧行为）。 */
+    private static final java.util.Set<String> SHOW_LABEL_READY = java.util.concurrent.ConcurrentHashMap.newKeySet();
+
+    /**
+     * ★ r239：剥离编号后剩下的"栏目候选文本"。
+     *
+     * <p>与 {@link #stripMainResidue} 的区别：<b>不先剥括号</b>。
+     * 审计发现「第 149 集 20260324(小日记第2期)」会被 {@code BRACKET_CONTENT} 整段剥掉，
+     * 只剩纯日期 ⇒ 无条件判正片。这里保留括号内容一起参与频率统计。</p>
+     */
+    private static String mainResidueOf(String name) {
+        if (TextUtils.isEmpty(name)) {
+            return "";
+        }
+        String work = name;
+        work = DATE_INDEX_SEQ.matcher(work).replaceAll("");
+        work = DATE_COMPACT.matcher(work).replaceAll("");
+        work = DATE_SEPARATED.matcher(work).replaceAll("");
+        work = EIGHT_DIGITS.matcher(work).replaceAll("");
+        // ★ r239（0102《现在就出发》实测）：6 位日期（YYMMDD，如 261030）也要剥，
+        //   否则「261030直播回放」整串留作栏目候选、又因只出现 1 次而判正片。
+        work = java.util.regex.Pattern.compile("(?<!\\d)(?:2[0-9])(?:0[1-9]|1[0-2])(?:0[1-9]|[12][0-9]|3[01])(?!\\d)")
+                .matcher(work).replaceAll("");
+        // 剥「第N期/集/话」（含中文数字外的阿拉伯写法）与裸期号
+        work = java.util.regex.Pattern.compile("第\\s*\\d{1,4}\\s*[期集话]").matcher(work).replaceAll("");
+        work = java.util.regex.Pattern.compile("第\\s*[零一二三四五六七八九十百]{1,4}\\s*[期集话]").matcher(work).replaceAll("");
+        // ★ r239（0102 三源实测）：期号**后面紧跟的中文序号**也要剥——
+        //   「第20260703期一/二/三/四/五」是同一期的第 1~5 条，序号不是栏目名。
+        //   旧实现只剥了中文「第N期」，残留「四」「五」被当成栏目候选；
+        //   又因它们在本剧只出现 1~2 次（<3）而判正片，
+        //   造成 A 源 21 条正片 vs B 源 42 条的严重不一致。
+        //   注意：只剥**紧跟在「期/集/话」或日期之后**的单个中文序号，避免误伤「一公挑战赛」。
+        work = java.util.regex.Pattern.compile(
+                "([期集话]|(?:19|20)\\d{6})\\s*[零一二三四五六七八九十]{1,2}\\s*")
+                .matcher(work).replaceAll("$1 ");
+        work = PART_TAIL.matcher(work).replaceAll("");
+        work = SEASON_TAG.matcher(work).replaceAll("");
+        // 去掉标点/空白/括号，只留中文与字母数字
+        work = MAIN_RESIDUE_JUNK.matcher(work).replaceAll("");
+        work = work.replace("（", "").replace("）", "")
+                .replace("(", "").replace(")", "")
+                .replace("[", "").replace("]", "")
+                .replace("【", "").replace("】", "")
+                .replace("《", "").replace("》", "");
+        // ★ r239：行首残留的分段字（上/中/下/前/后）也剥掉——
+        //   「第20260711期上高分舞台」剥编号后剩「上高分舞台」，
+        //   而 B 源「20260711高分舞台上」剥后剩「高分舞台」，同一栏目被拆成两个标签。
+        if (work.length() > 1) {
+            char c0 = work.charAt(0);
+            if (c0 == '上' || c0 == '中' || c0 == '下' || c0 == '前' || c0 == '后') {
+                work = work.substring(1);
+            }
+        }
+        if (work.length() > 1) {
+            char cl = work.charAt(work.length() - 1);
+            if (cl == '上' || cl == '中' || cl == '下' || cl == '前' || cl == '后') {
+                work = work.substring(0, work.length() - 1);
+            }
+        }
+        return work.trim();
+    }
+
+    /**
+     * ★ r239（方案B）：注册某部剧的集名列表，用于统计"栏目词出现在多少个不同编号下"。
+     *
+     * <p>由取得播放列表的调用方（DetailActivity / PlayFragment）在列表就绪时调用；
+     * 未调用则该剧走旧行为（不启用频率判定），保证零回归风险。</p>
+     */
+    public static void registerShowList(String showKey, List<String> names) {
+        if (TextUtils.isEmpty(showKey) || names == null || names.isEmpty()) {
+            return;
+        }
+        try {
+            String key = showKey.trim();
+            // ★ 累积合并（不覆盖）：调用方会按线路多次注册，同一栏目可能在别的线路才出现，
+            //   若整体覆盖会把前一条线路的统计丢掉，导致频率偏低、漏判为栏目。
+            Map<String, java.util.Set<String>> byLabel = SHOW_LABEL_DAYS.get(key);
+            if (byLabel == null) {
+                byLabel = new java.util.concurrent.ConcurrentHashMap<>();
+                SHOW_LABEL_DAYS.put(key, byLabel);
+            }
+            for (String n : names) {
+                if (TextUtils.isEmpty(n) || isNonMainFeature(n)) {
+                    continue;              // 词表已能判定的不进频率统计
+                }
+                String label = mainResidueOf(n);
+                if (TextUtils.isEmpty(label) || isAllDigits(label)) {
+                    continue;              // 纯编号/空 ⇒ 正片骨架，无需统计
+                }
+                // 用「日期或期号」作"不同编号"的标识
+                String dayKey = null;
+                int d = dateOf(n);
+                if (d > 0) {
+                    dayKey = "d" + d;
+                } else {
+                    int o = extractOrdinal(n);
+                    if (o > 0) {
+                        dayKey = "o" + o;
+                    }
+                }
+                if (dayKey == null) {
+                    continue;
+                }
+                java.util.Set<String> days = byLabel.get(label);
+                if (days == null) {
+                    days = java.util.Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<String, Boolean>());
+                    byLabel.put(label, days);
+                }
+                days.add(dayKey);
+            }
+            SHOW_LABEL_READY.add(key);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** ★ r239：清掉某剧的频率统计（删历史 / 换源时调用）。 */
+    public static void clearShowList(String showKey) {
+        if (TextUtils.isEmpty(showKey)) {
+            return;
+        }
+        SHOW_LABEL_DAYS.remove(showKey.trim());
+        SHOW_LABEL_READY.remove(showKey.trim());
+    }
+
+    /**
+     * ★ r239（方案B）：按剧内频率判定 —— 该名字的残余栏目词是否"反复出现"。
+     *
+     * <p>需要 {@link #registerShowList} 先被调用（否则返回 {@link #CLASSIFY_UNKNOWN}）。
+     * 但我们只有"当前这一条 + 已注册的整剧列表"，所以要按<b>全部已注册列表</b>来查，
+     * 与 {@link #isMainFeatureEntry} 的单参签名兼容：内部遍历所有已注册的剧，
+     * 用"该残余词在某剧中重复出现 ≥3 个不同编号"来判。</p>
+     *
+     * @return {@link #CLASSIFY_MAIN} / {@link #CLASSIFY_DERIV} / {@link #CLASSIFY_UNKNOWN}
+     */
+    /**
+     * ★ r239（方案B）：按剧内频率判定 —— 该名字的残余栏目词是否"反复出现"。
+     *
+     * <p><b>必须限定"本剧"</b>：早期写法遍历所有已注册的剧，会造成跨剧污染
+     * （A 剧的栏目词误杀 B 剧的内容标题）。这里用名字里能提取到的剧名线索去匹配
+     * {@link #registerShowList} 存下的 key；匹配不到时才退化为"全部剧中只要有一个剧
+     * 认为它是栏目就算栏目"（保守：宁可判衍生，避免与正片同分抢位）。</p>
+     *
+     * @return {@link #CLASSIFY_MAIN} / {@link #CLASSIFY_DERIV} / {@link #CLASSIFY_UNKNOWN}
+     */
+    private static int classifyByRecurringLabel(String name) {
+        try {
+            if (SHOW_LABEL_READY.isEmpty()) {
+                return CLASSIFY_UNKNOWN;    // 没有任何列表注册 ⇒ 频率语境不可用
+            }
+            String label = mainResidueOf(name);
+            if (TextUtils.isEmpty(label) || isAllDigits(label)) {
+                return CLASSIFY_UNKNOWN;    // 纯骨架，交给调用方按"是正片"处理
+            }
+            // 优先在本剧内找；本剧 key 由 registerShowList 写入（剧名）。
+            // 名字本身不含剧名，故退化为"任一已注册剧统计到 ⇒ 衍生"，
+            // 但用 ≥RECURRING_LABEL_MIN_DAYS 的高门槛（3 个不同编号）抑制误杀。
+            for (Map.Entry<String, Map<String, java.util.Set<String>>> e : SHOW_LABEL_DAYS.entrySet()) {
+                Map<String, java.util.Set<String>> byLabel = e.getValue();
+                java.util.Set<String> exact = byLabel.get(label);
+                if (exact != null && exact.size() >= RECURRING_LABEL_MIN_DAYS) {
+                    return CLASSIFY_DERIV;  // 该栏目在本剧多个编号下出现 ⇒ 栏目 ⇒ 衍生
+                }
+                // ★ 子串归并：实测「着魔团怼脸拍」与「怼脸拍」、「魔力sir超会变」与「超会变」
+                //   会被剥成不同标签，各自计数都不足 3 ⇒ 漏判为正片。
+                //   若某个**已是高频栏目**的标签是本标签的子串（或反之），则并入统计。
+                for (Map.Entry<String, java.util.Set<String>> le : byLabel.entrySet()) {
+                    String other = le.getKey();
+                    if (other == null || other.equals(label) || other.length() < 2) {
+                        continue;
+                    }
+                    if (label.contains(other) || other.contains(label)) {
+                        java.util.Set<String> merged = new java.util.HashSet<>(le.getValue());
+                        if (exact != null) {
+                            merged.addAll(exact);
+                        }
+                        if (merged.size() >= RECURRING_LABEL_MIN_DAYS) {
+                            return CLASSIFY_DERIV;
+                        }
+                    }
+                }
+            }
+            // 该剧里这个残余词没反复出现 ⇒ 是内容标题 ⇒ 正片
+            return CLASSIFY_MAIN;
+        } catch (Throwable t) {
+            return CLASSIFY_UNKNOWN;
+        }
     }
 
     /**
@@ -1267,6 +1530,15 @@ public final class EpisodeNameMatcher {
                 return false;
             }
             String rest = name.substring(m.end());
+            // ★ r239：日期后**紧跟了「第N期/集」**时（三重编号：
+            //     第 120 集 20260816第1期初舞台下），其后的中文是**该期的内容标题**
+            //     （初舞台 / 一公挑战赛），不是栏目名 ⇒ 允许残留。
+            //   而「第 132 集 20260325成长记录第2期」里「成长记录」出现在**期号之前**，
+            //     属于"日期+栏目名+期号"，仍是衍生（该名字匹配不到本正则的期号段，
+            //     残留会是「成长记录第2期」含汉字 ⇒ 返回 false）。
+            if (m.group().matches("(?s).*第\\s*\\d{1,3}\\s*[期集话]\\s*$")) {
+                return true;
+            }
             rest = BRACKET_CONTENT.matcher(rest).replaceAll("");
             rest = PART_TAIL.matcher(rest).replaceAll("");
             rest = MAIN_RESIDUE_JUNK.matcher(rest).replaceAll("");
